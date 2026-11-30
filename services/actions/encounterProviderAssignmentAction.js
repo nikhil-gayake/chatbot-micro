@@ -56,12 +56,42 @@ function nameTokens(value) {
     .filter(Boolean);
 }
 
+function isSelfAssigneeToken(name) {
+  return /^(me|myself|i)$/i.test(String(name || "").trim());
+}
+
+/**
+ * Destination self-assign ("assign this patient to me") — assignee is the
+ * authenticated actor, never a physician name token like "me".
+ */
+function isAssignToSelfPhrase(prompt) {
+  const text = String(prompt || "")
+    .toLowerCase()
+    .trim();
+  if (!text) return false;
+  // Named destination at the end wins over embedded "to me".
+  const endDest = text.match(
+    /\bto\s+(?:dr\.?\s*)?([a-z][a-z.'\-]+(?:\s+[a-z][a-z.'\-]+)?)\s*[.!]?\s*$/i,
+  );
+  if (endDest && !isSelfAssigneeToken(endDest[1])) {
+    return false;
+  }
+  return (
+    /\bassign\b.{0,64}\bto\s+(me|myself)\b/.test(text) ||
+    /\b(reassign|change|update)\b.{0,48}\b(physician|provider|doctor)\b.{0,32}\bto\s+(me|myself)\b/.test(
+      text,
+    )
+  );
+}
+
 /**
  * Extract physician name from assign phrasing.
+ * Never returns "me"/"myself" — those are self-assign tokens.
  */
 function extractPhysicianNameHint(prompt) {
   const text = String(prompt || "").trim();
   if (!text) return null;
+  if (isAssignToSelfPhrase(text)) return null;
 
   const patterns = [
     /\b(?:assign|reassign|change)\b.{0,40}\b(?:to|as)\s+(?:dr\.?\s*)?(.+?)(?:\s+to\s+this|\s+for\s+this|\s+on\s+this|\.|$)/i,
@@ -76,7 +106,11 @@ function extractPhysicianNameHint(prompt) {
         .replace(/\b(this\s+encounter|this\s+patient|the\s+encounter)\b/gi, "")
         .replace(/[.!?]+$/g, "")
         .trim();
-      if (cleaned && !/^(him|her|them|it|this|that)$/i.test(cleaned)) {
+      if (
+        cleaned &&
+        !/^(him|her|them|it|this|that)$/i.test(cleaned) &&
+        !isSelfAssigneeToken(cleaned)
+      ) {
         return cleaned;
       }
     }
@@ -141,8 +175,11 @@ function detectAssignProviderIntent(prompt) {
   if (detectAssignedProviderStatusIntent(prompt)) return null;
   if (detectListProvidersIntent(prompt)) return null;
 
+  const assignToSelf = isAssignToSelfPhrase(lower);
+
   if (
-    /\b(assign|reassign)\b.{0,48}\b(physician|provider|doctor|dr\.?|to this)\b/.test(
+    assignToSelf ||
+    /\b(assign|reassign)\b.{0,48}\b(physician|provider|doctor|dr\.?|to this|this\s+patient|this\s+encounter)\b/.test(
       lower,
     ) ||
     /\b(change|update)\b.{0,32}\b(assigned\s+)?(physician|provider|doctor)\b/.test(
@@ -155,7 +192,9 @@ function detectAssignProviderIntent(prompt) {
   ) {
     return {
       action: "assign",
-      physicianName: extractPhysicianNameHint(prompt),
+      assignToSelf,
+      // Self-assign never carries a name hint ("me" must not fuzzy-match Methew).
+      physicianName: assignToSelf ? null : extractPhysicianNameHint(prompt),
     };
   }
   return null;
@@ -208,8 +247,17 @@ function matchPhysicianAgainstList(candidates, { physicianName, userId } = {}) {
     return { status: "unique", matches: [hit], provider: hit };
   }
 
+  // "me"/"myself" are self-assign tokens — never substring-match into Methew/James/etc.
+  if (isSelfAssigneeToken(physicianName)) {
+    return { status: "none", matches: [] };
+  }
+
   const hint = normalizeNameKey(physicianName);
   if (!hint) {
+    return { status: "none", matches: [] };
+  }
+  // Tiny tokens are unsafe for includes() scoring (e.g. "me" ⊂ "methew").
+  if (hint.length < 3) {
     return { status: "none", matches: [] };
   }
   const hintTokens = hint.split(" ").filter(Boolean);
@@ -521,6 +569,7 @@ async function previewEncounterProviderAssignment(
     encounterId,
     physicianName = null,
     userId = null,
+    assignToSelf = false,
     authToken = null,
   } = {},
 ) {
@@ -541,9 +590,28 @@ async function previewEncounterProviderAssignment(
     dateOfService: row.date_of_service,
   });
 
+  // "Assign … to me" → authenticated actor only (never name-search "me").
+  let resolvedUserId = userId || null;
+  let resolvedName = physicianName || null;
+  const wantsSelf =
+    Boolean(assignToSelf) || isSelfAssigneeToken(physicianName);
+  if (wantsSelf) {
+    if (!clinicalContext?.actorId) {
+      return {
+        ok: true,
+        noop: true,
+        needsClarification: true,
+        previewText:
+          "I could not resolve the logged-in physician for self-assignment. No chart update was performed.",
+      };
+    }
+    resolvedUserId = String(clinicalContext.actorId);
+    resolvedName = null;
+  }
+
   const matched = matchPhysicianAgainstList(candidates, {
-    physicianName,
-    userId,
+    physicianName: resolvedName,
+    userId: resolvedUserId,
   });
 
   if (matched.status === "invalid_id") {
@@ -551,10 +619,13 @@ async function previewEncounterProviderAssignment(
       ok: true,
       noop: true,
       needsClarification: true,
-      previewText:
-        "That provider ID is not in the eligible physician list for this encounter's location. " +
-        "Ask me to list available physicians, then assign by name.\n" +
-        "No chart update has been performed.",
+      previewText: wantsSelf
+        ? "You are not in the eligible physician list for this encounter's location, so I cannot assign it to you. " +
+          "Ask me to list available physicians.\n" +
+          "No chart update has been performed."
+        : "That provider ID is not in the eligible physician list for this encounter's location. " +
+          "Ask me to list available physicians, then assign by name.\n" +
+          "No chart update has been performed.",
     };
   }
 
@@ -563,8 +634,8 @@ async function previewEncounterProviderAssignment(
       ok: true,
       noop: true,
       needsClarification: true,
-      previewText: physicianName
-        ? `No eligible physician matched "${physicianName}" at ${row.location_name || "this location"}. ` +
+      previewText: resolvedName
+        ? `No eligible physician matched "${resolvedName}" at ${row.location_name || "this location"}. ` +
           "Ask me to list available physicians, or try a fuller name.\n" +
           "No chart update has been performed."
         : 'Which physician should I assign? Reply e.g. "Assign Dr. Smith to this encounter".\n' +
@@ -768,6 +839,8 @@ module.exports = {
   ASSIGN_PERM_KEY,
   formatProviderDisplayName,
   normalizeNameKey,
+  isSelfAssigneeToken,
+  isAssignToSelfPhrase,
   extractPhysicianNameHint,
   detectAssignedProviderStatusIntent,
   detectListProvidersIntent,

@@ -18,6 +18,8 @@ const {
   detectAssignedProviderStatusIntent,
   detectListProvidersIntent,
   extractPhysicianNameHint,
+  isAssignToSelfPhrase,
+  isSelfAssigneeToken,
   getEncounterAssignedProvider,
   listProvidersForAssignment,
   previewEncounterProviderAssignment,
@@ -183,8 +185,9 @@ function ensureAssignEncounterProviderMethod() {
     title: "Assign / reassign encounter physician",
     description:
       "Assign or reassign the physician/provider on THIS encounter. " +
-      "Examples: assign Dr. Smith to this encounter; change the assigned physician to Dr. John; " +
-      "reassign this encounter to Dr. Smith. " +
+      "Examples: assign Dr. Smith to this encounter; assign this patient to me; " +
+      "change the assigned physician to Dr. John; reassign this encounter to Dr. Smith. " +
+      '"to me" / "to myself" always means the authenticated clinician — never a name search. ' +
       "NOT for listing physicians or asking who is assigned. NOT for resident assignment. " +
       "Backend: PATCH /patients/encounters/:encounterId/assign-provider " +
       '{ userId, assignType: "doctor" }.',
@@ -209,7 +212,11 @@ function ensureAssignEncounterProviderMethod() {
       const hit = detectAssignProviderIntent(prompt);
       if (!hit) return null;
       const payload = { assignType: "doctor" };
-      if (hit.physicianName) payload.physicianName = hit.physicianName;
+      if (hit.assignToSelf) {
+        payload.assignToSelf = true;
+      } else if (hit.physicianName) {
+        payload.physicianName = hit.physicianName;
+      }
       return { matched: true, payload, confidence: 0.94 };
     },
 
@@ -242,8 +249,23 @@ function ensureAssignEncounterProviderMethod() {
 
       next.assignType = "doctor";
 
-      if (!next.physicianName && hint) {
-        const fromIntent = detectAssignProviderIntent(hint);
+      const fromIntent = hint ? detectAssignProviderIntent(hint) : null;
+      const wantsSelf =
+        Boolean(next.assignToSelf) ||
+        Boolean(fromIntent?.assignToSelf) ||
+        isAssignToSelfPhrase(hint) ||
+        isSelfAssigneeToken(next.physicianName);
+
+      if (wantsSelf) {
+        // Authenticated actor only — drop LLM name/"me" and any forged userId.
+        next.assignToSelf = true;
+        delete next.physicianName;
+        if (clinicalContext?.actorId) {
+          next.userId = String(clinicalContext.actorId);
+        } else {
+          delete next.userId;
+        }
+      } else if (!next.physicianName && hint) {
         if (fromIntent?.physicianName) {
           next.physicianName = fromIntent.physicianName;
         } else {
@@ -254,7 +276,8 @@ function ensureAssignEncounterProviderMethod() {
 
       // Never keep an LLM-only userId unless we will re-validate against list in preview.
       // Strip clearly non-uuid junk; valid UUIDs still must match eligible list.
-      if (next.userId && typeof next.userId === "string") {
+      // Self-assign already bound actorId above — do not let a foreign UUID win.
+      if (!wantsSelf && next.userId && typeof next.userId === "string") {
         const v = next.userId.trim();
         if (
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
@@ -284,6 +307,7 @@ function ensureAssignEncounterProviderMethod() {
         encounterId: args.encounterId,
         physicianName: args.physicianName,
         userId: args.userId,
+        assignToSelf: Boolean(args.assignToSelf),
         authToken,
       });
     },
@@ -294,6 +318,7 @@ function ensureAssignEncounterProviderMethod() {
         assertCanAssignProvider,
         fetchEligiblePhysicians,
         matchPhysicianAgainstList,
+        isSelfAssigneeToken: isSelfTok,
       } = require("../../actions/encounterProviderAssignmentAction");
 
       await assertCanAssignProvider({ authToken });
@@ -310,20 +335,38 @@ function ensureAssignEncounterProviderMethod() {
         );
       }
 
+      const wantsSelf =
+        Boolean(args.assignToSelf) || isSelfTok(args.physicianName);
+      let matchUserId = args.userId || null;
+      let matchName = args.physicianName || null;
+      if (wantsSelf) {
+        if (!clinicalContext?.actorId) {
+          const { AuthorizationError } = require("../../authorizationService");
+          throw new AuthorizationError(
+            401,
+            "Authenticated provider identity is required for self-assignment",
+          );
+        }
+        matchUserId = String(clinicalContext.actorId);
+        matchName = null;
+      }
+
       const candidates = await fetchEligiblePhysicians({
         authToken,
         locationId: row.location_id,
         dateOfService: row.date_of_service,
       });
       const matched = matchPhysicianAgainstList(candidates, {
-        userId: args.userId,
-        physicianName: args.physicianName,
+        userId: matchUserId,
+        physicianName: matchName,
       });
       if (matched.status !== "unique") {
         const { AuthorizationError } = require("../../authorizationService");
         throw new AuthorizationError(
           403,
-          "Selected physician is not eligible for this encounter location",
+          wantsSelf
+            ? "You are not eligible to be assigned on this encounter's location"
+            : "Selected physician is not eligible for this encounter location",
         );
       }
 
@@ -333,6 +376,7 @@ function ensureAssignEncounterProviderMethod() {
       delete args.discard;
       delete args.duplicate_assign;
       delete args.physicianName;
+      delete args.assignToSelf;
     },
 
     async afterBackendExecute({ args, clinicalContext, pool, api }) {

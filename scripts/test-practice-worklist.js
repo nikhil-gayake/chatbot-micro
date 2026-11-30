@@ -1276,6 +1276,110 @@ async function runTests() {
         `total=${sqlAfterStale.total} msg=${(sqlAfterStale.message || "").slice(0, 120)}`,
       );
 
+      // Handler + session collectionRef: same conversation must clear stale unseen.
+      const priorUnseenCollection = {
+        kind: "PRACTICE_WORKLIST",
+        filter: {
+          ...priorUnseenOnly,
+          dos: today(),
+          mineOnly: true,
+        },
+        encounterIds: [enc1],
+        total: 1,
+        practiceId: practiceA,
+      };
+      const handledAfterUnseen = await handlePracticeWorklist({
+        pool,
+        clinicalContext: practiceCtx(),
+        prompt: askTodayMine,
+        history: [],
+        priorCollectionRef: priorUnseenCollection,
+      });
+      const handledFresh = await handlePracticeWorklist({
+        pool,
+        clinicalContext: practiceCtx(),
+        prompt: askTodayMine,
+        history: [],
+        priorCollectionRef: null,
+      });
+      pass(
+        "17t8 handler prior unseen collection does not stick (same as fresh)",
+        handledAfterUnseen?.collectionRef?.filter?.seen === SEEN_FILTER.ANY &&
+          handledAfterUnseen?.collectionRef?.filter?.mineOnly === true &&
+          handledAfterUnseen?.collectionRef?.filter?.dos === today() &&
+          handledFresh?.collectionRef?.filter?.seen === SEEN_FILTER.ANY &&
+          handledAfterUnseen?.result?.total === handledFresh?.result?.total &&
+          !/unseen/i.test(String(handledAfterUnseen?.message || "")),
+        JSON.stringify({
+          after: {
+            seen: handledAfterUnseen?.collectionRef?.filter?.seen,
+            mineOnly: handledAfterUnseen?.collectionRef?.filter?.mineOnly,
+            total: handledAfterUnseen?.result?.total,
+          },
+          fresh: {
+            seen: handledFresh?.collectionRef?.filter?.seen,
+            total: handledFresh?.result?.total,
+          },
+        }),
+      );
+
+      const handledAfterSeen = await handlePracticeWorklist({
+        pool,
+        clinicalContext: practiceCtx(),
+        prompt: askTodayMine,
+        priorCollectionRef: {
+          kind: "PRACTICE_WORKLIST",
+          filter: priorSeenOnly,
+          encounterIds: [],
+          total: 0,
+          practiceId: practiceA,
+        },
+      });
+      const handledAfterUnassigned = await handlePracticeWorklist({
+        pool,
+        clinicalContext: practiceCtx(),
+        prompt: askTodayMine,
+        priorCollectionRef: {
+          kind: "PRACTICE_WORKLIST",
+          filter: priorUnassignedOnly,
+          encounterIds: [],
+          total: 0,
+          practiceId: practiceA,
+        },
+      });
+      pass(
+        "17t9 handler prior seen/unassigned cleared by today's assigned-to-me",
+        handledAfterSeen?.collectionRef?.filter?.seen === SEEN_FILTER.ANY &&
+          handledAfterUnassigned?.collectionRef?.filter?.assignment ===
+            ASSIGNMENT_FILTER.ANY &&
+          handledAfterUnassigned?.collectionRef?.filter?.mineOnly === true,
+      );
+
+      const explicitAll = resolveWorklistFilters(
+        "Show all today's encounters assigned to me.",
+        priorUnseenOnly,
+        { withProvenance: true },
+      );
+      pass(
+        "17t10 explicit all encounters clears prior unseen (provenance)",
+        explicitAll?.filters?.seen === SEEN_FILTER.ANY &&
+          explicitAll?.filters?.mineOnly === true &&
+          explicitAll?.provenance?.sources?.seen === "current_message" &&
+          explicitAll?.provenance?.previous?.seen === SEEN_FILTER.UNSEEN &&
+          explicitAll?.provenance?.resolved?.seen === SEEN_FILTER.ANY,
+        JSON.stringify(explicitAll?.provenance?.sources || {}),
+      );
+
+      const otherConversation = resolveWorklistFilters(askTodayMine, null, {
+        withProvenance: true,
+      });
+      pass(
+        "17t11 different conversation (no prior) does not inherit unseen",
+        otherConversation?.filters?.seen === SEEN_FILTER.ANY &&
+          otherConversation?.provenance?.previous == null &&
+          otherConversation?.provenance?.sources?.seen === "defaulted",
+      );
+
       const mineAll = await getPracticeEncounterWorklist(
         pool,
         practiceCtx(),

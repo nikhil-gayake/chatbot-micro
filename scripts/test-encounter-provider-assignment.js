@@ -38,6 +38,8 @@ const {
   detectAssignProviderIntent,
   detectAssignedProviderStatusIntent,
   detectListProvidersIntent,
+  extractPhysicianNameHint,
+  isAssignToSelfPhrase,
   matchPhysicianAgainstList,
   previewEncounterProviderAssignment,
   commitEncounterProviderAssignment,
@@ -118,6 +120,25 @@ function doctorRows() {
       last_name: "Doe",
       name: "Jane Doe, MD",
       specialty: "Hospitalist",
+      is_provider: true,
+    },
+    // Substring trap: "me" ⊂ "Methew" — must never win for "assign to me".
+    {
+      id: "0004b893-db23-4775-bdf1-751858dae3cc",
+      first_name: "Gennie",
+      last_name: "Methew",
+      name: "Gennie Methew",
+      specialty: "Neurology",
+      is_provider: true,
+    },
+    // Authenticated actor (Tushar) — eligible for self-assign tests.
+    {
+      id: actorId,
+      first_name: "Tushar",
+      last_name: "Sawant",
+      name: "Tushar Sawant, MBBS",
+      specialty: "Neurology",
+      credential: "MBBS",
       is_provider: true,
     },
     {
@@ -419,6 +440,51 @@ async function main() {
         routeByFastMatch("Add this encounter to my Sidelist.")?.methodName ===
           "update_encounter_sidelist_status",
     );
+
+    const selfPrompt = "Assign this patient to me";
+    const selfHit = detectAssignProviderIntent(selfPrompt);
+    pass(
+      "5b assign this patient to me → assignToSelf, no physicianName",
+      selfHit?.action === "assign" &&
+        selfHit?.assignToSelf === true &&
+        selfHit?.physicianName == null &&
+        isAssignToSelfPhrase(selfPrompt) &&
+        extractPhysicianNameHint(selfPrompt) == null &&
+        routeByFastMatch(selfPrompt)?.methodName === ASSIGN_METHOD_NAME &&
+        routeByFastMatch(selfPrompt)?.payload?.assignToSelf === true &&
+        !routeByFastMatch(selfPrompt)?.payload?.physicianName,
+    );
+
+    const meMatch = matchPhysicianAgainstList(doctorRows(), {
+      physicianName: "me",
+    });
+    const methewByName = matchPhysicianAgainstList(doctorRows(), {
+      physicianName: "Gennie Methew",
+    });
+    const selfByActorId = matchPhysicianAgainstList(doctorRows(), {
+      userId: actorId,
+    });
+    pass(
+      "5c physicianName me must NOT fuzzy-match Methew; actorId resolves Tushar",
+      meMatch.status === "none" &&
+        methewByName.status === "unique" &&
+        methewByName.provider.last_name === "Methew" &&
+        selfByActorId.status === "unique" &&
+        selfByActorId.provider.id === actorId,
+      JSON.stringify({ me: meMatch.status, self: selfByActorId.provider?.name }),
+    );
+
+    pass(
+      "5d named assign still extracts physician (not self)",
+      detectAssignProviderIntent("Assign Dr. Jane Doe to this encounter.")
+        ?.assignToSelf !== true &&
+        detectAssignProviderIntent("Assign Dr. Jane Doe to this encounter.")
+          ?.physicianName &&
+        /jane/i.test(
+          detectAssignProviderIntent("Assign Dr. Jane Doe to this encounter.")
+            .physicianName,
+        ),
+    );
   }
 
   const pool = memoryPool({ provider_id: null });
@@ -458,9 +524,11 @@ async function main() {
     pass(
       "8 retrieve available physicians (doctor-eligible only)",
       listed.ok &&
-        listed.providers.length === 3 &&
+        listed.providers.length >= 3 &&
         listed.providers.every((p) => p.id !== "99999999-9999-4999-8999-999999999999") &&
+        listed.providers.some((p) => p.id === actorId) &&
         /Eligible physicians/i.test(listed.message),
+      `count=${listed.providers?.length}`,
     );
 
     const statusExec = await executeMethod(GET_ASSIGNED_METHOD_NAME, {
@@ -490,6 +558,47 @@ async function main() {
         !preview.noop &&
         preview.targetProviderId === providerJane &&
         /confirm/i.test(preview.previewText),
+    );
+
+    // Bug repro: "Assign this patient to me" must target authenticated actor,
+    // never fuzzy-match physicianName "me" into Gennie Methew.
+    const selfPreview = await previewEncounterProviderAssignment(pool, ctx(), {
+      encounterId,
+      assignToSelf: true,
+      physicianName: "me",
+      // Forged LLM UUID must be ignored when assignToSelf is set.
+      userId: "0004b893-db23-4775-bdf1-751858dae3cc",
+    });
+    pass(
+      "10b assign to me previews authenticated actor (not Methew)",
+      selfPreview.ok &&
+        !selfPreview.noop &&
+        selfPreview.targetProviderId === actorId &&
+        /Tushar Sawant/i.test(selfPreview.previewText) &&
+        !/Gennie Methew/i.test(selfPreview.previewText) &&
+        selfPreview.payload?.userId === actorId,
+      selfPreview.previewText?.slice(0, 160),
+    );
+
+    const preparedSelf = await prepareMethodCall(ASSIGN_METHOD_NAME, {
+      clinicalContext: ctx(),
+      payload: {
+        hintPrompt: "Assign this patient to me",
+        encounterId,
+        // LLM may invent a foreign UUID — resolvePayload must overwrite.
+        userId: "0004b893-db23-4775-bdf1-751858dae3cc",
+        physicianName: "me",
+      },
+      history: [],
+      pool,
+    });
+    pass(
+      "10c resolvePayload self-assign binds actorId, strips me/Methew UUID",
+      preparedSelf.ok &&
+        preparedSelf.payload?.assignToSelf === true &&
+        preparedSelf.payload?.userId === actorId &&
+        !preparedSelf.payload?.physicianName,
+      JSON.stringify(preparedSelf.payload || preparedSelf),
     );
 
     const committed = await commitEncounterProviderAssignment(pool, ctx(), {
@@ -903,6 +1012,30 @@ async function main() {
       /No physician|Assigned physician/i.test(whoMsg || ""),
       String(whoMsg).slice(0, 80),
     );
+
+    const selfMsg = await handleSupportedWorkflowAction({
+      pool,
+      clinicalContext: ctx(),
+      prompt: "Assign this patient to me",
+      history: [],
+      forceRoute: true,
+    });
+    pass(
+      "34b handler assign-to-me previews Tushar, not Methew",
+      /PHYSICIAN ASSIGNMENT/i.test(selfMsg || "") &&
+        /Tushar Sawant/i.test(selfMsg || "") &&
+        /44444444-4444-4444-8444-444444444444/i.test(selfMsg || "") &&
+        !/Gennie Methew/i.test(selfMsg || "") &&
+        pool.encounters.get(encounterId).provider_id == null,
+      String(selfMsg).slice(0, 200),
+    );
+    // Cancel pending self-assign so the Jane Doe flow below stays clean.
+    await handleSupportedWorkflowAction({
+      pool,
+      clinicalContext: ctx(),
+      prompt: "cancel",
+      history: [],
+    });
 
     const previewMsg = await handleSupportedWorkflowAction({
       pool,

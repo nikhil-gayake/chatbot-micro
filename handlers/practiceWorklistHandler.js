@@ -152,9 +152,12 @@ async function handlePracticeWorklist({
     priorCollectionRef && Number.isFinite(Number(priorCollectionRef.total))
       ? Number(priorCollectionRef.total)
       : null;
-  let resolvedFilters = resolveWorklistFilters(prompt, previousFilter, {
+  const resolvedTurn = resolveWorklistFilters(prompt, previousFilter, {
     priorTotal,
+    withProvenance: true,
   });
+  let resolvedFilters = resolvedTurn?.filters || null;
+  let filterProvenance = resolvedTurn?.provenance || null;
 
   // Patient-scoped encounter list with no prior collection still needs filters.
   if (
@@ -163,6 +166,7 @@ async function handlePracticeWorklist({
   ) {
     resolvedFilters =
       detectPracticeWorklistIntent(prompt) || defaultPatientScopedFilters();
+    filterProvenance = null;
   }
 
   // Prefer deterministic resolved filters (including contextual follow-ups).
@@ -192,14 +196,28 @@ async function handlePracticeWorklist({
               clinicalContext,
               resolvedFilters,
             );
+      // Safe filter diagnostics only — no patient names / clinical notes / PHI.
       logInfo("practiceWorklist.resolved", {
+        practiceId: clinicalContext?.practiceId || null,
+        actorId: clinicalContext?.actorId || null,
         mineOnly: Boolean(resolvedFilters.mineOnly),
         dos: resolvedFilters.dos || null,
         seen: resolvedFilters.seen || null,
-        patientId: resolvedFilters.patientId || null,
+        sidelist: resolvedFilters.sidelist || null,
+        assignment: resolvedFilters.assignment || null,
+        patientScoped: Boolean(resolvedFilters.patientId),
         offset: resolvedFilters.offset || 0,
         followUp: Boolean(previousFilter),
         total: result?.total,
+        filterProvenance: filterProvenance
+          ? {
+              mode: filterProvenance.mode,
+              previous: filterProvenance.previous,
+              detected: filterProvenance.detected,
+              resolved: filterProvenance.resolved,
+              sources: filterProvenance.sources,
+            }
+          : null,
       });
       return {
         message: result.message,

@@ -1014,8 +1014,172 @@ function applyWorklistFollowUpDelta(previousFilter, delta) {
 }
 
 /**
+ * Attribute each final filter to current message, prior collection, or system default.
+ * Used for safe diagnostics (no PHI).
+ */
+function describeWorklistFilterSources({
+  previousFilter = null,
+  detectedFilter = null,
+  followUpDelta = null,
+  resolvedFilters = null,
+  mode = "fresh",
+} = {}) {
+  const prev = cloneWorklistFilters(previousFilter);
+  const detected = detectedFilter
+    ? sanitizeWorklistFilters(detectedFilter)
+    : null;
+  const resolved = sanitizeWorklistFilters(resolvedFilters);
+  if (!resolved) return null;
+
+  const sourceFor = (key, { defaultValue, detectedValue, prevValue, resolvedValue }) => {
+    if (mode === "pagination") {
+      if (key === "offset" || key === "limit") return "current_message";
+      return prev ? "inherited" : "defaulted";
+    }
+    if (mode === "follow_up") {
+      if (followUpDelta?.keys?.has(key)) return "current_message";
+      if (prevValue != null && prevValue !== defaultValue) return "inherited";
+      return "defaulted";
+    }
+    // fresh or merge (full detect)
+    if (detected) {
+      const detectedSet =
+        detectedValue !== undefined && detectedValue !== null;
+      if (mode === "merge") {
+        // Full detects always authoritatively set seen/sidelist/assignment
+        // (including ANY, which clears a stale prior restriction).
+        if (
+          key === "seen" ||
+          key === "sidelist" ||
+          key === "assignment" ||
+          key === "noteFilter"
+        ) {
+          return "current_message";
+        }
+        if (key === "dos" || key === "dateFrom" || key === "dateTo") {
+          if (detected.dateError) return "current_message";
+          if (detectedValue) return "current_message";
+          if (prevValue) return "inherited";
+          return "defaulted";
+        }
+        if (key === "mineOnly" || key === "otherPhysiciansOnly") {
+          if (Boolean(detectedValue)) return "current_message";
+          if (Boolean(prevValue) && Boolean(resolvedValue)) return "inherited";
+          return "defaulted";
+        }
+        if (detectedSet && detectedValue !== defaultValue) {
+          return "current_message";
+        }
+        if (
+          prevValue != null &&
+          prevValue !== defaultValue &&
+          resolvedValue === prevValue
+        ) {
+          return "inherited";
+        }
+        return "defaulted";
+      }
+      // fresh (no prior)
+      if (detectedSet && detectedValue !== defaultValue) return "current_message";
+      return "defaulted";
+    }
+    if (
+      prevValue != null &&
+      prevValue !== defaultValue &&
+      resolvedValue === prevValue
+    ) {
+      return "inherited";
+    }
+    return "defaulted";
+  };
+
+  const keys = {
+    dos: {
+      defaultValue: null,
+      detectedValue: detected?.dos ?? null,
+      prevValue: prev?.dos ?? null,
+      resolvedValue: resolved.dos ?? null,
+    },
+    seen: {
+      defaultValue: SEEN_FILTER.ANY,
+      detectedValue: detected?.seen ?? null,
+      prevValue: prev?.seen ?? null,
+      resolvedValue: resolved.seen ?? null,
+    },
+    sidelist: {
+      defaultValue: SIDELIST_FILTER.ANY,
+      detectedValue: detected?.sidelist ?? null,
+      prevValue: prev?.sidelist ?? null,
+      resolvedValue: resolved.sidelist ?? null,
+    },
+    assignment: {
+      defaultValue: ASSIGNMENT_FILTER.ANY,
+      detectedValue: detected?.assignment ?? null,
+      prevValue: prev?.assignment ?? null,
+      resolvedValue: resolved.assignment ?? null,
+    },
+    mineOnly: {
+      defaultValue: false,
+      detectedValue: detected ? Boolean(detected.mineOnly) : null,
+      prevValue: prev ? Boolean(prev.mineOnly) : null,
+      resolvedValue: Boolean(resolved.mineOnly),
+    },
+    otherPhysiciansOnly: {
+      defaultValue: false,
+      detectedValue: detected ? Boolean(detected.otherPhysiciansOnly) : null,
+      prevValue: prev ? Boolean(prev.otherPhysiciansOnly) : null,
+      resolvedValue: Boolean(resolved.otherPhysiciansOnly),
+    },
+    offset: {
+      defaultValue: 0,
+      detectedValue: detected?.offset ?? null,
+      prevValue: prev?.offset ?? null,
+      resolvedValue: resolved.offset ?? 0,
+    },
+  };
+
+  const sources = {};
+  for (const [key, meta] of Object.entries(keys)) {
+    sources[key] = sourceFor(key, meta);
+  }
+
+  return {
+    mode,
+    previous: prev
+      ? {
+          dos: prev.dos || null,
+          seen: prev.seen || null,
+          sidelist: prev.sidelist || null,
+          assignment: prev.assignment || null,
+          mineOnly: Boolean(prev.mineOnly),
+          offset: prev.offset || 0,
+        }
+      : null,
+    detected: detected
+      ? {
+          dos: detected.dos || null,
+          seen: detected.seen || null,
+          sidelist: detected.sidelist || null,
+          assignment: detected.assignment || null,
+          mineOnly: Boolean(detected.mineOnly),
+        }
+      : null,
+    resolved: {
+      dos: resolved.dos || null,
+      seen: resolved.seen || null,
+      sidelist: resolved.sidelist || null,
+      assignment: resolved.assignment || null,
+      mineOnly: Boolean(resolved.mineOnly),
+      offset: resolved.offset || 0,
+    },
+    sources,
+  };
+}
+
+/**
  * Resolve worklist filters for a turn, optionally merging a prior trusted collection filter.
- * Follow-ups cannot broaden the query by silently dropping prior filters.
+ * Full worklist asks take authoritative seen/assignment/sidelist from the current message
+ * (ANY clears stale prior restrictions). Pagination / short follow-ups keep prior scope.
  */
 function resolveWorklistFilters(prompt, previousFilter = null, options = {}) {
   const prev = cloneWorklistFilters(previousFilter);
@@ -1023,6 +1187,21 @@ function resolveWorklistFilters(prompt, previousFilter = null, options = {}) {
     options.priorTotal != null && Number.isFinite(Number(options.priorTotal))
       ? Number(options.priorTotal)
       : null;
+  const withProvenance = Boolean(options.withProvenance);
+  const finish = (filters, meta) => {
+    const resolved = sanitizeWorklistFilters(filters);
+    if (!withProvenance) return resolved;
+    return {
+      filters: resolved,
+      provenance: describeWorklistFilterSources({
+        previousFilter: prev,
+        detectedFilter: meta.detected || null,
+        followUpDelta: meta.followUpDelta || null,
+        resolvedFilters: resolved,
+        mode: meta.mode || "fresh",
+      }),
+    };
+  };
 
   // Pagination follow-ups win over fresh worklist intent ("show remaining encounters").
   if (prev) {
@@ -1050,29 +1229,38 @@ function resolveWorklistFilters(prompt, previousFilter = null, options = {}) {
       if (delta.atEnd) {
         const kept = cloneWorklistFilters(prev);
         kept.offset = currentOffset;
-        return sanitizeWorklistFilters(kept);
+        return finish(kept, { mode: "pagination", followUpDelta: delta });
       }
-      return applyWorklistFollowUpDelta(prev, delta);
+      return finish(applyWorklistFollowUpDelta(prev, delta), {
+        mode: "pagination",
+        followUpDelta: delta,
+      });
     }
   }
 
   const detected = detectPracticeWorklistIntent(prompt);
 
   if (detected && prev) {
-    return mergeWorklistFilters(prev, detected);
+    return finish(mergeWorklistFilters(prev, detected), {
+      mode: "merge",
+      detected,
+    });
   }
   if (detected) {
-    return sanitizeWorklistFilters(detected);
+    return finish(detected, { mode: "fresh", detected });
   }
 
   if (prev) {
     const delta = detectWorklistFollowUpDelta(prompt);
     if (delta) {
-      return applyWorklistFollowUpDelta(prev, delta);
+      return finish(applyWorklistFollowUpDelta(prev, delta), {
+        mode: "follow_up",
+        followUpDelta: delta,
+      });
     }
   }
 
-  return null;
+  return withProvenance ? { filters: null, provenance: null } : null;
 }
 
 function buildFilterClauses(filters, clinicalContext) {
@@ -1812,6 +2000,7 @@ module.exports = {
   detectWorklistPaginationFollowUp,
   mergeWorklistFilters,
   resolveWorklistFilters,
+  describeWorklistFilterSources,
   sanitizeWorklistFilters,
   buildFilterClauses,
   isOtherPhysicianToken,
