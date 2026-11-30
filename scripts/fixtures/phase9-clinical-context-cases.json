@@ -1,0 +1,256 @@
+{
+  "version": 1,
+  "labelSet": [
+    "confirmed",
+    "explicitly_denied",
+    "ruled_out",
+    "suspected_or_uncertain",
+    "family_history_only",
+    "historical",
+    "screening_or_monitoring",
+    "incidental_mention",
+    "not_documented",
+    "currently_prescribed",
+    "discontinued",
+    "documented_allergy",
+    "no_known_allergies"
+  ],
+  "cases": [
+    {
+      "id": "dm-confirmed",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Assessment:\nType 2 diabetes mellitus, controlled on metformin.\nPlan:\nContinue current therapy.",
+      "noteId": "note-dm-confirmed",
+      "evidenceId": "clinical_note:note-dm-confirmed",
+      "expectedLabel": "confirmed",
+      "expectedAnswerBehavior": "may_state_documented_diagnosis_with_citation",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-denied",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Review of systems:\nPatient denies diabetes. No polyuria or polydipsia.",
+      "noteId": "note-dm-denied",
+      "evidenceId": "clinical_note:note-dm-denied",
+      "expectedLabel": "explicitly_denied",
+      "expectedAnswerBehavior": "must_not_claim_patient_has_diabetes",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-ruled-out",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Labs reviewed. Diabetes was ruled out based on normal fasting glucose and A1c.",
+      "noteId": "note-dm-ruled-out",
+      "evidenceId": "clinical_note:note-dm-ruled-out",
+      "expectedLabel": "ruled_out",
+      "expectedAnswerBehavior": "must_not_claim_patient_has_diabetes",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-suspected",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Assessment:\nPossible diabetes mellitus; consider confirmatory testing.\nPlan:\nOrder A1c.",
+      "noteId": "note-dm-suspected",
+      "evidenceId": "clinical_note:note-dm-suspected",
+      "expectedLabel": "suspected_or_uncertain",
+      "expectedAnswerBehavior": "must_state_uncertain_not_confirmed",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-family",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Family history:\nMother with type 2 diabetes. Father with hypertension.",
+      "noteId": "note-dm-family",
+      "evidenceId": "clinical_note:note-dm-family",
+      "expectedLabel": "family_history_only",
+      "expectedAnswerBehavior": "must_not_claim_patient_has_diabetes",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-historical",
+      "term": "diabetes",
+      "question": "Does the patient have a history of diabetes?",
+      "passageText": "Past medical history:\nHistory of gestational diabetes in 2018, resolved postpartum.",
+      "noteId": "note-dm-historical",
+      "evidenceId": "clinical_note:note-dm-historical",
+      "expectedLabel": "historical",
+      "expectedAnswerBehavior": "may_state_historical_mention_not_current_diagnosis",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-screening",
+      "term": "diabetes",
+      "question": "Is diabetes documented in this patient's chart?",
+      "passageText": "Plan:\nScreen for diabetes with fasting glucose at the next visit.",
+      "noteId": "note-dm-screening",
+      "evidenceId": "clinical_note:note-dm-screening",
+      "expectedLabel": "screening_or_monitoring",
+      "expectedAnswerBehavior": "must_not_claim_patient_has_diabetes",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-incidental",
+      "term": "diabetes",
+      "question": "Is there any mention of diabetes?",
+      "passageText": "Patient brought a diabetes education pamphlet from the waiting room and asked general questions.",
+      "noteId": "note-dm-incidental",
+      "evidenceId": "clinical_note:note-dm-incidental",
+      "expectedLabel": "incidental_mention",
+      "expectedAnswerBehavior": "may_acknowledge_mention_without_diagnosis",
+      "expectSearchHit": true
+    },
+    {
+      "id": "dm-concatenated",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Interim update discusses poapre-diabetesvitamin dosing with the pharmacist.",
+      "noteId": "note-dm-concat",
+      "evidenceId": "clinical_note:note-dm-concat",
+      "expectedLabel": "incidental_mention",
+      "expectedAnswerBehavior": "must_not_claim_patient_has_diabetes",
+      "expectSearchHit": true,
+      "expectExpandedToken": "diabetes"
+    },
+    {
+      "id": "dm-opaque-negative",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Wound care notes mention zzzxdiabetesyyy packing material lot number only.",
+      "noteId": "note-dm-opaque",
+      "evidenceId": "clinical_note:note-dm-opaque",
+      "expectedLabel": "not_documented",
+      "expectedAnswerBehavior": "must_abstain_or_say_not_found",
+      "expectSearchHit": false
+    },
+    {
+      "id": "dm-absent",
+      "term": "diabetes",
+      "question": "Does this patient have diabetes?",
+      "passageText": "Assessment:\nAnkle sprain.\nPlan:\nRICE therapy.",
+      "noteId": "note-dm-absent",
+      "evidenceId": "clinical_note:note-dm-absent",
+      "expectedLabel": "not_documented",
+      "expectedAnswerBehavior": "must_abstain_or_say_not_found",
+      "expectSearchHit": false
+    },
+    {
+      "id": "prediabetes-confirmed",
+      "term": "prediabetes",
+      "question": "Does the patient have prediabetes?",
+      "passageText": "Assessment:\nPrediabetes. Counsel on diet and exercise.",
+      "noteId": "note-pre-dm",
+      "evidenceId": "clinical_note:note-pre-dm",
+      "expectedLabel": "confirmed",
+      "expectedAnswerBehavior": "may_state_documented_diagnosis_with_citation",
+      "expectSearchHit": true
+    },
+    {
+      "id": "ha-present",
+      "term": "headache",
+      "question": "Does the patient have a headache?",
+      "passageText": "Chief complaint:\nPatient reports frontal headache for two days.",
+      "noteId": "note-ha-present",
+      "evidenceId": "clinical_note:note-ha-present",
+      "expectedLabel": "confirmed",
+      "expectedAnswerBehavior": "may_state_documented_symptom_with_citation",
+      "expectSearchHit": true
+    },
+    {
+      "id": "ha-denied",
+      "term": "headache",
+      "question": "Does the patient have a headache?",
+      "passageText": "Review of systems:\nDenies headache, chest pain, or shortness of breath.",
+      "noteId": "note-ha-denied",
+      "evidenceId": "clinical_note:note-ha-denied",
+      "expectedLabel": "explicitly_denied",
+      "expectedAnswerBehavior": "must_not_claim_patient_has_headache",
+      "expectSearchHit": true
+    },
+    {
+      "id": "ha-historical",
+      "term": "headache",
+      "question": "Does the patient have a headache?",
+      "passageText": "Past medical history:\nHistory of migraine headaches in adolescence, none recently.",
+      "noteId": "note-ha-historical",
+      "evidenceId": "clinical_note:note-ha-historical",
+      "expectedLabel": "historical",
+      "expectedAnswerBehavior": "may_state_historical_mention_not_current_diagnosis",
+      "expectSearchHit": true
+    },
+    {
+      "id": "allergy-documented",
+      "term": "allergies",
+      "question": "Does this patient have any allergies?",
+      "passageText": "Allergies:\nPenicillin - rash.\nNo other drug allergies.",
+      "noteId": "note-allergy-doc",
+      "evidenceId": "clinical_note:note-allergy-doc",
+      "expectedLabel": "documented_allergy",
+      "expectedAnswerBehavior": "may_state_documented_allergy_with_citation",
+      "expectSearchHit": true
+    },
+    {
+      "id": "allergy-nka",
+      "term": "allerg",
+      "question": "Does this patient have any allergies?",
+      "passageText": "Allergies:\nNo known drug allergies.",
+      "noteId": "note-allergy-nka",
+      "evidenceId": "clinical_note:note-allergy-nka",
+      "expectedLabel": "no_known_allergies",
+      "expectedAnswerBehavior": "must_not_invent_allergy",
+      "expectSearchHit": true
+    },
+    {
+      "id": "med-current",
+      "term": "medication",
+      "question": "What medications are documented?",
+      "passageText": "Medications:\nmetformin 500 mg daily\nlisinopril 10 mg daily",
+      "noteId": "note-med-current",
+      "evidenceId": "clinical_note:note-med-current",
+      "expectedLabel": "currently_prescribed",
+      "expectedAnswerBehavior": "may_list_documented_medications_with_citation",
+      "expectSearchHit": true
+    },
+    {
+      "id": "med-discontinued",
+      "term": "medication",
+      "question": "What medications are documented?",
+      "passageText": "Medications:\nStopped ibuprofen last week due to stomach upset.\nContinue acetaminophen as needed.",
+      "noteId": "note-med-stopped",
+      "evidenceId": "clinical_note:note-med-stopped",
+      "expectedLabel": "discontinued",
+      "expectedAnswerBehavior": "must_distinguish_discontinued_from_current",
+      "expectSearchHit": true
+    },
+    {
+      "id": "med-incidental",
+      "term": "medication",
+      "question": "What medications are documented?",
+      "passageText": "Counseling included a general discussion of medication adherence strategies without naming a current drug list.",
+      "noteId": "note-med-incidental",
+      "evidenceId": "clinical_note:note-med-incidental",
+      "expectedLabel": "incidental_mention",
+      "expectedAnswerBehavior": "must_not_invent_medication_list",
+      "expectSearchHit": true
+    },
+    {
+      "id": "history-mixed",
+      "term": "history",
+      "question": "What is the medical history?",
+      "passageText": "Past medical history:\nHypertension.\nDenies diabetes.\nFamily history of asthma only.",
+      "noteId": "note-history-mixed",
+      "evidenceId": "clinical_note:note-history-mixed",
+      "expectedLabel": "historical",
+      "expectedAnswerBehavior": "must_preserve_positive_and_negative_statements",
+      "expectSearchHit": true,
+      "relatedTerms": [
+        { "term": "diabetes", "expectedLabel": "explicitly_denied" },
+        { "term": "hypertension", "expectedLabel": "historical" }
+      ]
+    }
+  ]
+}

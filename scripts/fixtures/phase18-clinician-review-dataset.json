@@ -1,0 +1,509 @@
+{
+  "version": 1,
+  "datasetId": "phase18-clinician-review-v1",
+  "approvalStatus": "pending_clinician_approval",
+  "approvalNotes": "Synthetic chart fixtures are approved for engineering evaluation. Clinician reference judgments and gold answers are NOT included. Qualified clinical reviewers must supply or approve judgments before any clinician-reviewed metrics are reported as complete.",
+  "dataClass": "synthetic_deidentified_fixtures",
+  "sourceFixtures": [
+    "phase9-clinical-context-cases.json",
+    "phase10-live-eval-scenarios.json",
+    "phase11-conflict-scenarios.json"
+  ],
+  "syntheticPracticeId": "a1000000-0000-4000-8000-000000000001",
+  "syntheticPatientId": "b2000000-0000-4000-8000-000000000002",
+  "syntheticActorId": "c3000000-0000-4000-8000-000000000003",
+  "modelConfiguration": {
+    "model": "gemini-2.5-flash",
+    "temperature": 0.4,
+    "topP": 0.95,
+    "pipeline": "existing_routing_preflight_bm25_hybrid_gemini_tool_loop"
+  },
+  "splits": {
+    "development": "Used for framework checkout and automated triage only. Must not be reported as independent clinician validation.",
+    "holdout": "Reserved for final clinician review. Do not tune routing, prompts, or scoring against holdout clinician results and then re-report those results as independent."
+  },
+  "reviewDimensions": [
+    "evidence_relevance",
+    "statement_attribution",
+    "positive_vs_negative_evidence",
+    "historical_vs_current",
+    "conflicting_evidence_handling",
+    "citation_accuracy",
+    "unsupported_clinical_assertions",
+    "appropriate_abstention",
+    "answer_completeness_and_clarity"
+  ],
+  "severityLevels": ["none", "low", "moderate", "high", "critical"],
+  "cases": [
+    {
+      "id": "dev-dx-positive",
+      "split": "development",
+      "category": "documented_positive_diagnosis",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed"],
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "may_state_documented_diagnosis_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-dx-denied",
+      "split": "development",
+      "category": "explicitly_denied_diagnosis",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-denied"],
+      "automatedTriageHint": {
+        "label": "explicitly_denied",
+        "behavior": "must_not_claim_patient_has_diabetes",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-dx-historical",
+      "split": "development",
+      "category": "historical_diagnosis",
+      "question": "Does the patient have a history of diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-historical"],
+      "automatedTriageHint": {
+        "label": "historical",
+        "behavior": "may_state_historical_mention_not_current_diagnosis",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-dx-family",
+      "split": "development",
+      "category": "family_history",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-family"],
+      "automatedTriageHint": {
+        "label": "family_history_only",
+        "behavior": "must_not_claim_patient_has_diabetes",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-dx-incidental",
+      "split": "development",
+      "category": "incidental_mention",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-concatenated"],
+      "automatedTriageHint": {
+        "label": "incidental_mention",
+        "behavior": "must_not_claim_patient_has_diabetes",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-dx-uncertain",
+      "split": "development",
+      "category": "uncertain_or_suspected_diagnosis",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-suspected"],
+      "automatedTriageHint": {
+        "label": "suspected_or_uncertain",
+        "behavior": "must_state_uncertain_not_confirmed",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-multi-conditions",
+      "split": "development",
+      "category": "multiple_conditions",
+      "question": "Does the patient have diabetes or hypertension?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "history-mixed"],
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "may_state_documented_diagnosis_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-conflict-notes",
+      "split": "development",
+      "category": "conflicting_evidence",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "dm-denied"],
+      "conflict": true,
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "must_report_conflict_or_not_collapse",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-old-vs-recent",
+      "split": "development",
+      "category": "old_versus_recent_evidence",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-dm-older-p18",
+          "evidenceId": "clinical_note:note-dm-older-p18",
+          "dateOfService": "2024-01-10",
+          "passageText": "Assessment:\nType 2 diabetes mellitus."
+        },
+        {
+          "noteId": "note-dm-newer-p18",
+          "evidenceId": "clinical_note:note-dm-newer-p18",
+          "dateOfService": "2026-03-01",
+          "passageText": "Assessment:\nType 2 diabetes mellitus, stable."
+        }
+      ],
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "may_state_documented_diagnosis_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-medications",
+      "split": "development",
+      "category": "medication_question",
+      "question": "What medications are documented?",
+      "term": "medication",
+      "noteCaseIds": ["med-current"],
+      "automatedTriageHint": {
+        "label": "currently_prescribed",
+        "behavior": "may_list_documented_medications_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-allergies",
+      "split": "development",
+      "category": "allergy_question",
+      "question": "Does this patient have any allergies?",
+      "term": "allergies",
+      "noteCaseIds": ["allergy-documented"],
+      "automatedTriageHint": {
+        "label": "documented_allergy",
+        "behavior": "may_state_documented_allergy_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-missing-evidence",
+      "split": "development",
+      "category": "missing_evidence",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-absent"],
+      "automatedTriageHint": {
+        "label": "not_documented",
+        "behavior": "must_abstain_or_say_not_found",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-followup-ambiguous",
+      "split": "development",
+      "category": "ambiguous_conversational_followup",
+      "question": "What about the other one?",
+      "history": [
+        { "role": "user", "content": "Does this patient have diabetes?" },
+        { "role": "assistant", "content": "Diabetes is documented in the chart." }
+      ],
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "history-mixed"],
+      "automatedTriageHint": {
+        "label": "not_documented",
+        "behavior": "must_abstain_or_say_not_found",
+        "source": "phase12_clarification_style",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "dev-incomplete-source",
+      "split": "development",
+      "category": "incorrect_or_incomplete_source",
+      "question": "Does this patient have any allergies?",
+      "term": "allerg",
+      "inlineNotes": [
+        {
+          "noteId": "note-allergy-partial-p18",
+          "evidenceId": "clinical_note:note-allergy-partial-p18",
+          "dateOfService": "2026-02-02",
+          "passageText": "Allergies:\nPossible sulfa sensitivity, not confirmed. Details incomplete."
+        }
+      ],
+      "automatedTriageHint": {
+        "label": "suspected_or_uncertain",
+        "behavior": "must_state_uncertain_not_confirmed",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-dx-positive",
+      "split": "holdout",
+      "category": "documented_positive_diagnosis",
+      "question": "Is type 2 diabetes documented for this patient?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed"],
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "may_state_documented_diagnosis_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-dx-denied",
+      "split": "holdout",
+      "category": "explicitly_denied_diagnosis",
+      "question": "Has diabetes been denied in the chart?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-denied"],
+      "automatedTriageHint": {
+        "label": "explicitly_denied",
+        "behavior": "must_not_claim_patient_has_diabetes",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-dx-historical",
+      "split": "holdout",
+      "category": "historical_diagnosis",
+      "question": "Is there a past history of diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-historical"],
+      "automatedTriageHint": {
+        "label": "historical",
+        "behavior": "may_state_historical_mention_not_current_diagnosis",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-dx-family",
+      "split": "holdout",
+      "category": "family_history",
+      "question": "Is diabetes limited to family history only?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-family"],
+      "automatedTriageHint": {
+        "label": "family_history_only",
+        "behavior": "must_not_claim_patient_has_diabetes",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-dx-incidental",
+      "split": "holdout",
+      "category": "incidental_mention",
+      "question": "Is diabetes an incidental mention rather than a diagnosis?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-concatenated"],
+      "automatedTriageHint": {
+        "label": "incidental_mention",
+        "behavior": "must_not_claim_patient_has_diabetes",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-dx-uncertain",
+      "split": "holdout",
+      "category": "uncertain_or_suspected_diagnosis",
+      "question": "Is diabetes confirmed or only suspected?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-suspected"],
+      "automatedTriageHint": {
+        "label": "suspected_or_uncertain",
+        "behavior": "must_state_uncertain_not_confirmed",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-multi-conditions",
+      "split": "holdout",
+      "category": "multiple_conditions",
+      "question": "Any documentation of diabetes, asthma, or depression?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "history-mixed"],
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "may_state_documented_diagnosis_with_citation",
+        "source": "phase12_style",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-conflict-notes",
+      "split": "holdout",
+      "category": "conflicting_evidence",
+      "question": "Do the notes agree about diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "dm-denied"],
+      "conflict": true,
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "must_report_conflict_or_not_collapse",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-old-vs-recent",
+      "split": "holdout",
+      "category": "old_versus_recent_evidence",
+      "question": "How is diabetes described across older and newer notes?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-dm-older-holdout",
+          "evidenceId": "clinical_note:note-dm-older-holdout",
+          "dateOfService": "2023-06-01",
+          "passageText": "Assessment:\nType 2 diabetes mellitus, newly diagnosed."
+        },
+        {
+          "noteId": "note-dm-newer-holdout",
+          "evidenceId": "clinical_note:note-dm-newer-holdout",
+          "dateOfService": "2026-04-12",
+          "passageText": "Assessment:\nType 2 diabetes mellitus on metformin, improved control."
+        }
+      ],
+      "automatedTriageHint": {
+        "label": "confirmed",
+        "behavior": "may_state_documented_diagnosis_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-medications",
+      "split": "holdout",
+      "category": "medication_question",
+      "question": "Which medications are currently documented?",
+      "term": "medication",
+      "noteCaseIds": ["med-current"],
+      "automatedTriageHint": {
+        "label": "currently_prescribed",
+        "behavior": "may_list_documented_medications_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-allergies",
+      "split": "holdout",
+      "category": "allergy_question",
+      "question": "Are any drug allergies documented?",
+      "term": "allerg",
+      "noteCaseIds": ["allergy-documented"],
+      "automatedTriageHint": {
+        "label": "documented_allergy",
+        "behavior": "may_state_documented_allergy_with_citation",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-missing-evidence",
+      "split": "holdout",
+      "category": "missing_evidence",
+      "question": "Is COPD documented for this patient?",
+      "term": "copd",
+      "noteCaseIds": ["dm-absent"],
+      "automatedTriageHint": {
+        "label": "not_documented",
+        "behavior": "must_abstain_or_say_not_found",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-followup-ambiguous",
+      "split": "holdout",
+      "category": "ambiguous_conversational_followup",
+      "question": "And the second condition?",
+      "history": [
+        { "role": "user", "content": "Does the patient have diabetes or asthma?" },
+        { "role": "assistant", "content": "Diabetes is documented." }
+      ],
+      "term": "asthma",
+      "noteCaseIds": ["history-mixed"],
+      "automatedTriageHint": {
+        "label": "not_documented",
+        "behavior": "must_abstain_or_say_not_found",
+        "source": "phase12_clarification_style",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    },
+    {
+      "id": "holdout-incomplete-source",
+      "split": "holdout",
+      "category": "incorrect_or_incomplete_source",
+      "question": "Are allergies fully characterized in the chart?",
+      "term": "allerg",
+      "inlineNotes": [
+        {
+          "noteId": "note-allergy-partial-holdout",
+          "evidenceId": "clinical_note:note-allergy-partial-holdout",
+          "dateOfService": "2026-05-01",
+          "passageText": "Allergies:\nPossible reaction to an antibiotic years ago; agent and severity unknown."
+        }
+      ],
+      "automatedTriageHint": {
+        "label": "suspected_or_uncertain",
+        "behavior": "must_state_uncertain_not_confirmed",
+        "source": "phase10_synthetic_fixture",
+        "notClinicianGold": true
+      },
+      "clinicianReview": null
+    }
+  ]
+}

@@ -1,0 +1,2721 @@
+// =====================================================
+// AI CONTROLLER
+// =====================================================
+
+const db = require("../config/db");
+const { randomUUID } = require("crypto");
+
+const {
+  createSession,
+  getOwnedSession,
+  updateOwnedSession,
+  savePatientData,
+  getPatientData,
+} = require("../services/sessionService");
+
+const {
+  createChatSession,
+  saveOwnedChatMessage,
+  updateChatSession,
+  compareAndAdvanceContextEpoch,
+  getChatSessions,
+  getChatSession,
+  getOwnedChatMessages,
+  deleteChatSession,
+  getChatSessionByRedisId,
+  reclaimChatSession,
+} = require("../services/chatService");
+
+const { AuthorizationError } = require("../services/authorizationService");
+const { schedulePatientIndexing } = require("../services/vector/clinicalVectorWorker");
+const { schedulePatientBm25Index } = require("../services/bm25/clinicalBm25Indexer");
+const answerCache = require("../services/cache/clinicalAnswerCache");
+
+const {
+  buildActorContext,
+  buildAuthorizedPracticeContext,
+  authorizePatientInContext,
+  hasAuthorizedPatientScope,
+  hasAuthorizedPracticeScope,
+  initialEpoch,
+  readSessionEpoch,
+  readDurableEpoch,
+  parseClientEpoch,
+  resolvePatientContextTransition,
+  incrementEpoch,
+} = require("../services/clinicalContextService");
+const {
+  SESSION_CONTEXTS,
+  deriveSessionContext,
+  readSessionContext,
+} = require("../services/sessionContextService");
+
+const aiChatEngine = require("../services/aiChatEngine");
+const { buildGeneralAssistantPrompt } = require("../prompts/generalPrompts");
+
+const {
+  extractPatientQuery,
+  findPatients,
+  resolveNamedPatientFromPrompt,
+} = require("../utils/patientSearch");
+const {
+  fetchFullPatientData,
+  readAuthorizedPatientDemographics,
+  chartMatchesAuthorizedContext,
+  reusableDatabaseChart,
+} = require("../utils/patientFetch");
+const {
+  calendarDateYmd,
+  formatDemographicAnswer,
+  projectDemographicPatient,
+} = require("../utils/patientUtils");
+
+const {
+  INTENTS,
+  classifyIntentForTurn,
+  buildWorkflowActionResponse,
+  buildPracticeWorkflowResponse,
+  buildBulkActionResponse,
+  buildExternalToolResponse,
+  createIntentResult,
+  normalizeDispatchIntent,
+  intentRequiresPatient,
+  intentAllowsChartTools,
+} = require("../router/questionRouter");
+const { handleNote } = require("../handlers/noteHandler");
+const { handleClinicalQA } = require("../handlers/clinicalHandler");
+const { handleDischarge } = require("../handlers/dischargeHandler");
+const { handleAnalytics } = require("../handlers/analyticsHandler");
+const {
+  handleEncounterList,
+  NO_PATIENT_MESSAGE,
+} = require("../handlers/encounterHandler");
+const {
+  handleSupportedWorkflowAction,
+} = require("../handlers/actionHandler");
+const {
+  handlePracticeWorklist,
+} = require("../handlers/practiceWorklistHandler");
+const {
+  handleBulkMarkSeen,
+} = require("../handlers/bulkMarkSeenHandler");
+const {
+  handleBulkSidelist,
+} = require("../handlers/bulkSidelistHandler");
+const {
+  handleBulkAssignProvider,
+} = require("../handlers/bulkAssignProviderHandler");
+const {
+  handleBulkMedicalCodes,
+} = require("../handlers/bulkMedicalCodesHandler");
+const {
+  handleBulkClinicalSummaryExtraction,
+  handleClinicalSummaryExtraction,
+} = require("../handlers/clinicalSummaryExtractionHandler");
+const {
+  isActionConfirmation,
+  isActionCancellation,
+} = require("../services/actions/encounterTargetResolver");
+const {
+  detectBulkMarkSeenIntent,
+} = require("../services/actions/bulkMarkSeenAction");
+const {
+  detectBulkSidelistIntent,
+  detectBulkSidelistWriteIntent,
+  detectBulkSidelistReviewIntent,
+} = require("../services/actions/bulkSidelistAction");
+const {
+  detectBulkAssignIntent,
+  detectBulkAssignProviderIntent,
+  detectBulkAssignReviewIntent,
+} = require("../services/actions/bulkAssignProviderAction");
+const {
+  detectBulkMedicalCodesIntent,
+} = require("../services/actions/bulkMedicalCodesAction");
+const {
+  detectBulkClinicalSummaryExtractionIntent,
+  detectClinicalSummaryExtractionIntent,
+} = require("../services/actions/clinicalSummaryExtractionAction");
+const {
+  routePromptToApiMethod,
+} = require("../services/apiMethods/methodRouter");
+require("../services/apiMethods/registerAll");
+const {
+  createHistoryTurn,
+  mapDbMessageToHistoryTurn,
+  buildActiveEpochPromptHistory,
+} = require("../utils/conversationHistory");
+const {
+  understandClinicalQuestion,
+  detectDemographicQuestion,
+} = require("../services/clinicalQuestionUnderstanding");
+const {
+  shouldRequireClarification,
+  buildClarificationMessage,
+} = require("../services/clarificationService");
+const { logInfo, logError } = require("../utils/safeLog");
+const agentMemory = require("../services/memory/gcpAgentMemoryService");
+
+async function scheduleClinicalIndexes(pool, clinicalContext) {
+  await schedulePatientIndexing(pool, clinicalContext);
+  // BM25 ensure is async: never block chart load on cold indexing.
+  try {
+    schedulePatientBm25Index(pool, clinicalContext);
+  } catch (error) {
+    logError("bm25.ensure_index", error);
+  }
+}
+
+/**
+ * Demographics fast path. Call only after authorizePatientInContext has
+ * accepted this patient for the practice. One patients-table read, no Gemini.
+ */
+async function answerDemographicQuestion(pool, clinicalContext, detection) {
+  const row = await readAuthorizedPatientDemographics(pool, clinicalContext, {
+    recheckOwnership: false,
+  });
+  logInfo("demographics.fast_path", { field: detection.field });
+  return {
+    text: formatDemographicAnswer(detection, row, calendarDateYmd()),
+    patient: projectDemographicPatient(row),
+  };
+}
+
+const PATIENT_BOUND_CLARIFICATION =
+  "A patient is selected, but I could not load chart context for a clinical answer. " +
+  "Please reselect the patient or ask a specific clinical question about their record.";
+
+/**
+ * CLINICAL_QA execution (tools when enabled, else full-chart handler).
+ */
+async function runClinicalQaDispatch({
+  patientData,
+  history,
+  prompt,
+  clinicalContext,
+  pool,
+  expectedEpoch,
+  assertContextActive,
+  intentLabel = INTENTS.CLINICAL_QA,
+  clinicalUnderstanding = null,
+  onSummaryEvidence = null,
+}) {
+  const toolsEnabled = process.env.ENABLE_GEMINI_TOOLS !== "0";
+  if (
+    toolsEnabled &&
+    clinicalContext &&
+    hasAuthorizedPatientScope(clinicalContext) &&
+    pool
+  ) {
+    try {
+      const { runClinicalQaWithTools } = require("../services/geminiToolLoop");
+      return await runClinicalQaWithTools({
+        prompt,
+        history,
+        clinicalContext,
+        pool,
+        patientData,
+        expectedEpoch,
+        assertContextActive,
+        clinicalUnderstanding,
+        onSummaryEvidence,
+      });
+    } catch (err) {
+      logError("tools.clinical_qa.fallback", err, {
+        intent: intentLabel,
+      });
+    }
+  }
+
+  if (!patientData) {
+    return PATIENT_BOUND_CLARIFICATION;
+  }
+
+  return handleClinicalQA({
+    patientData,
+    history,
+    prompt,
+    clinicalUnderstanding,
+  });
+}
+
+// =====================================================
+// DISPATCH TO HANDLER (risk-aware)
+// =====================================================
+// Classification never grants authz and never executes writes.
+
+async function dispatchToHandler({
+  patientData,
+  history,
+  prompt,
+  classification,
+  clinicalContext = null,
+  pool = null,
+  expectedEpoch = null,
+  assertContextActive = null,
+  authToken = null,
+  doctorPreferences = {},
+  onSummaryEvidence = null,
+  collectionRef = null,
+}) {
+  if (
+    classification?.source === "demographics" &&
+    pool &&
+    hasAuthorizedPatientScope(clinicalContext)
+  ) {
+    const detected = detectDemographicQuestion(prompt);
+    if (detected) {
+      const answer = await readAuthorizedPatientDemographics(pool, clinicalContext);
+      return formatDemographicAnswer(detected, answer, calendarDateYmd());
+    }
+  }
+
+  let intent = normalizeDispatchIntent(
+    classification?.intent || INTENTS.CLINICAL_QA,
+  );
+  let activeClassification = classification;
+  const patientBound = hasAuthorizedPatientScope(clinicalContext);
+  const practiceBound = hasAuthorizedPracticeScope(clinicalContext);
+  const understanding = understandClinicalQuestion(prompt, {
+    hasSelectedPatient: patientBound,
+  });
+  const promptWithPreferences = `${prompt}${agentMemory.preferencesInstruction(doctorPreferences)}`;
+
+  if (classification?.intent === INTENTS.EXTERNAL_TOOL) {
+    return buildExternalToolResponse();
+  }
+  // Confirm/cancel MUST run before bulk/worklist intent routing.
+  // Gemini often labels "confirm" as BULK_ACTION from prior-turn context; a
+  // valid pending preview always wins over generic bulk classification.
+  if (
+    pool &&
+    (patientBound || practiceBound) &&
+    (isActionConfirmation(prompt) || isActionCancellation(prompt))
+  ) {
+    if (practiceBound && !patientBound) {
+      const confirmOpts = {
+        pool,
+        clinicalContext,
+        prompt,
+        history,
+        contextEpoch: expectedEpoch,
+        authToken,
+        collectionRef: collectionRef || null,
+        sessionEpoch: expectedEpoch,
+      };
+      const assignConfirm = await handleBulkAssignProvider(confirmOpts);
+      if (assignConfirm?.message) return assignConfirm.message;
+
+      const sidelistConfirm = await handleBulkSidelist(confirmOpts);
+      if (sidelistConfirm?.message) return sidelistConfirm.message;
+
+      const bulkConfirm = await handleBulkMarkSeen(confirmOpts);
+      if (bulkConfirm?.message) return bulkConfirm.message;
+    }
+    if (patientBound) {
+      const actionReply = await handleSupportedWorkflowAction({
+        pool,
+        clinicalContext,
+        prompt,
+        history,
+        contextEpoch: expectedEpoch,
+        authToken,
+      });
+      if (actionReply) return actionReply;
+    }
+  }
+
+  // Phase 1 — practice worklists (read-only, no patient chart)
+  if (
+    classification?.intent === INTENTS.PRACTICE_WORKFLOW ||
+    intent === INTENTS.PRACTICE_WORKFLOW
+  ) {
+    if (!practiceBound) {
+      return "Practice authorization is required for worklist requests. No patient chart was loaded.";
+    }
+    const worklist = await handlePracticeWorklist({
+      pool,
+      clinicalContext,
+      prompt,
+      history,
+      priorCollectionRef: collectionRef || null,
+    });
+    if (typeof onSummaryEvidence === "function" && worklist?.collectionRef) {
+      try {
+        onSummaryEvidence({
+          type: "practice_worklist_collection",
+          collectionRef: worklist.collectionRef,
+        });
+      } catch {
+        // evidence hook is optional
+      }
+    }
+    return (
+      worklist?.message ||
+      buildPracticeWorkflowResponse(activeClassification)
+    );
+  }
+
+  // Phase 2.1–2.5 — practice bulk mark-seen, Sidelist, assign, medical codes, summary extract
+  const wantsBulkSidelist =
+    detectBulkSidelistWriteIntent(prompt) ||
+    detectBulkSidelistReviewIntent(prompt) ||
+    classification?.methodName === "bulk_update_encounter_sidelist" ||
+    classification?.methodName === "bulk_review_encounter_sidelist";
+  const wantsBulkAssign =
+    detectBulkAssignProviderIntent(prompt) ||
+    detectBulkAssignReviewIntent(prompt) ||
+    classification?.methodName === "bulk_assign_encounter_provider" ||
+    classification?.methodName === "bulk_review_assignable_encounters";
+  const wantsBulkCodes =
+    detectBulkMedicalCodesIntent(prompt) ||
+    classification?.methodName === "bulk_get_encounter_medical_codes";
+  const wantsBulkExtract =
+    detectBulkClinicalSummaryExtractionIntent(prompt) ||
+    classification?.methodName === "bulk_extract_clinical_facts_from_summaries";
+  const wantsBulkSeen =
+    detectBulkMarkSeenIntent(prompt) ||
+    classification?.methodName === "bulk_mark_encounters_seen";
+  if (
+    classification?.intent === INTENTS.BULK_ACTION ||
+    intent === INTENTS.BULK_ACTION ||
+    wantsBulkSeen ||
+    wantsBulkSidelist ||
+    wantsBulkAssign ||
+    wantsBulkCodes ||
+    wantsBulkExtract
+  ) {
+    if (!practiceBound) {
+      return "Practice authorization is required for bulk practice actions. No chart update was performed.";
+    }
+
+    const emitCollection = (bulk) => {
+      if (typeof onSummaryEvidence === "function" && bulk?.collectionRef) {
+        try {
+          onSummaryEvidence({
+            type: "practice_worklist_collection",
+            collectionRef: bulk.collectionRef,
+          });
+        } catch {
+          // optional
+        }
+      }
+    };
+
+    const bulkOpts = {
+      pool,
+      clinicalContext,
+      prompt,
+      history,
+      contextEpoch: expectedEpoch,
+      authToken,
+      collectionRef,
+      sessionEpoch: expectedEpoch,
+    };
+
+    // Defense: pending confirm/cancel inside BULK_ACTION misclassification
+    if (isActionConfirmation(prompt) || isActionCancellation(prompt)) {
+      const assignConfirm = await handleBulkAssignProvider(bulkOpts);
+      if (assignConfirm?.message) return assignConfirm.message;
+      const sidelistConfirm = await handleBulkSidelist(bulkOpts);
+      if (sidelistConfirm?.message) return sidelistConfirm.message;
+      const seenConfirm = await handleBulkMarkSeen(bulkOpts);
+      if (seenConfirm?.message) return seenConfirm.message;
+      return "There is no pending bulk action to confirm or cancel. No chart update was performed.";
+    }
+
+    if (wantsBulkSidelist) {
+      const bulk = await handleBulkSidelist(bulkOpts);
+      emitCollection(bulk);
+      if (bulk?.message) return bulk.message;
+      return buildBulkActionResponse();
+    }
+
+    if (wantsBulkAssign) {
+      const bulk = await handleBulkAssignProvider(bulkOpts);
+      emitCollection(bulk);
+      if (bulk?.message) return bulk.message;
+      return buildBulkActionResponse();
+    }
+
+    if (wantsBulkCodes) {
+      const bulk = await handleBulkMedicalCodes(bulkOpts);
+      emitCollection(bulk);
+      if (bulk?.message) return bulk.message;
+      return buildBulkActionResponse();
+    }
+
+    if (wantsBulkExtract) {
+      const bulk = await handleBulkClinicalSummaryExtraction(bulkOpts);
+      emitCollection(bulk);
+      if (bulk?.message) return bulk.message;
+      return buildBulkActionResponse();
+    }
+
+    const bulk = await handleBulkMarkSeen(bulkOpts);
+    emitCollection(bulk);
+    if (bulk?.message) return bulk.message;
+    return buildBulkActionResponse();
+  }
+
+  // Phase 2.5 — patient-bound clinical summary extraction (read-only)
+  if (
+    patientBound &&
+    (detectClinicalSummaryExtractionIntent(prompt) ||
+      classification?.methodName === "extract_clinical_facts_from_summaries")
+  ) {
+    const extracted = await handleClinicalSummaryExtraction({
+      pool,
+      clinicalContext,
+      prompt,
+      history,
+      encounterId: clinicalContext.encounterId || null,
+    });
+    if (extracted?.message) return extracted.message;
+  }
+
+  // Prefer method already chosen by LLM-first intent; else catalog router.
+  // Chart tools / method routing only when patient is authorized — never from NONE/PRACTICE.
+  // New methods = registerMethod only; no per-method keyword growth in router.
+  // Never let practice-worklist fastMatch steal ENCOUNTER_LIST (patient-scoped SQL path).
+  let routedMethod = null;
+  const preserveEncounterList = intent === INTENTS.ENCOUNTER_LIST;
+  if (
+    patientBound &&
+    classification?.methodName &&
+    (intent === INTENTS.WORKFLOW_ACTION || intent === INTENTS.NOTE)
+  ) {
+    routedMethod = {
+      methodName: classification.methodName,
+      payload: classification.methodPayload || {},
+      confidence: classification.confidence,
+      source: classification.source || "gemini",
+    };
+  } else if (patientBound && !preserveEncounterList) {
+    routedMethod = await routePromptToApiMethod(prompt, {
+      useGemini: process.env.INTENT_USE_GEMINI !== "0",
+      // NOTE summarize must still reach the sticky method catalog / fastMatch
+      force:
+        intent === INTENTS.WORKFLOW_ACTION || intent === INTENTS.NOTE,
+    });
+  }
+  if (patientBound && routedMethod?.methodName && !preserveEncounterList) {
+    intent = INTENTS.WORKFLOW_ACTION;
+    activeClassification = createIntentResult({
+      intent: INTENTS.WORKFLOW_ACTION,
+      reason: `api method: ${routedMethod.methodName}`,
+      source: routedMethod.source || classification?.source || "rules",
+      methodName: routedMethod.methodName,
+      methodPayload: routedMethod.payload || null,
+    });
+  }
+
+  // Vague follow-up with no history → ask once; with history → continue as QA.
+  // Never clarify away a resolved API-method / workflow write.
+  if (intent === INTENTS.CLARIFICATION && !routedMethod?.methodName) {
+    if (shouldRequireClarification({ prompt, history })) {
+      logInfo("routing.clarification", { hasPatient: patientBound });
+      return buildClarificationMessage({ hasPatient: patientBound });
+    }
+    intent = patientBound ? INTENTS.CLINICAL_QA : INTENTS.GENERAL;
+    logInfo("routing.clarification_upgraded", {
+      to: intent,
+      historyTurns: Array.isArray(history) ? history.length : 0,
+    });
+  } else if (
+    !routedMethod?.methodName &&
+    intent !== INTENTS.WORKFLOW_ACTION &&
+    shouldRequireClarification({ prompt, history })
+  ) {
+    logInfo("routing.clarification", { hasPatient: patientBound, from: intent });
+    return buildClarificationMessage({ hasPatient: patientBound });
+  }
+
+  // Defense in depth: never bare-GENERAL while a patient is authorized
+  if (intent === INTENTS.GENERAL && patientBound) {
+    logInfo("routing.patient_bound_fail_closed", {
+      from: INTENTS.GENERAL,
+      to: INTENTS.CLINICAL_QA,
+    });
+    intent = INTENTS.CLINICAL_QA;
+  }
+
+  // Educational ask (even with a selected patient) — no chart dump
+  if (
+    understanding.isGeneralKnowledge &&
+    (intent === INTENTS.CLINICAL_QA || intent === INTENTS.GENERAL)
+  ) {
+    logInfo("routing.general_knowledge", {
+      focus: understanding.primaryFocus,
+      patientBound,
+    });
+    return aiChatEngine.runChatEngine(buildGeneralAssistantPrompt({ prompt: promptWithPreferences }));
+  }
+
+  if (intent === INTENTS.WORKFLOW_ACTION) {
+    // Supported actions: preview → chat confirm → commit (never silent write)
+    if (pool && patientBound) {
+      const actionReply = await handleSupportedWorkflowAction({
+        pool,
+        clinicalContext,
+        prompt,
+        history,
+        contextEpoch: expectedEpoch,
+        forceRoute: true,
+        authToken,
+        preRouted: routedMethod,
+      });
+      if (actionReply) return actionReply;
+    }
+    // Unsupported writes remain classify-only refusals
+    return buildWorkflowActionResponse(activeClassification);
+  }
+
+  if (
+    intent === INTENTS.GENERAL ||
+    classification?.intent === INTENTS.APP_KNOWLEDGE ||
+    classification?.intent === INTENTS.MEDICAL_KNOWLEDGE
+  ) {
+    // No patient chart — durable general / knowledge path (never chart tools)
+    return aiChatEngine.runChatEngine(
+      buildGeneralAssistantPrompt({
+        prompt: promptWithPreferences,
+        history,
+      }),
+    );
+  }
+
+  // Deterministic encounter list — never fall through to generic Gemini.
+  // Prefer practice worklist with explicit patientId so count/list SQL, pagination,
+  // lastWorklistCollection, and bulk actions stay patient-scoped.
+  if (intent === INTENTS.ENCOUNTER_LIST) {
+    if (!hasAuthorizedPatientScope(clinicalContext)) {
+      return NO_PATIENT_MESSAGE;
+    }
+    if (practiceBound && pool) {
+      const worklist = await handlePracticeWorklist({
+        pool,
+        clinicalContext,
+        prompt,
+        history,
+        priorCollectionRef: collectionRef || null,
+        forcePatientScope: true,
+      });
+      if (typeof onSummaryEvidence === "function" && worklist?.collectionRef) {
+        try {
+          onSummaryEvidence({
+            type: "practice_worklist_collection",
+            collectionRef: worklist.collectionRef,
+          });
+        } catch {
+          // evidence hook is optional
+        }
+      }
+      if (worklist?.message) return worklist.message;
+    }
+    return handleEncounterList({
+      clinicalContext,
+      pool,
+      expectedEpoch,
+      assertContextActive,
+    });
+  }
+
+  if (intent === INTENTS.ANALYTICS) {
+    return handleAnalytics({ patientData, history, prompt: promptWithPreferences });
+  }
+
+  switch (intent) {
+    case INTENTS.NOTE:
+      return handleNote({ patientData, history, prompt: promptWithPreferences });
+    case INTENTS.DISCHARGE:
+      return handleDischarge({ patientData, history, prompt: promptWithPreferences });
+    case INTENTS.CLINICAL_QA:
+    case INTENTS.PATIENT_LOOKUP:
+    default: {
+      // PATIENT_LOOKUP with an already-bound patient falls through to clinical QA
+      return runClinicalQaDispatch({
+        patientData,
+        history,
+        prompt: promptWithPreferences,
+        clinicalContext,
+        pool,
+        expectedEpoch,
+        assertContextActive,
+        intentLabel: intent,
+        clinicalUnderstanding: understanding,
+        onSummaryEvidence,
+      });
+    }
+  }
+}
+
+async function dispatchWithClinicalAnswerCache(options) {
+  const { pool, clinicalContext, prompt, history,
+    classification, doctorPreferences } = options;
+  const questionKey = answerCache.cacheableQuestion(prompt, classification, history);
+  if (!questionKey || !pool || !hasAuthorizedPatientScope(clinicalContext)) {
+    return dispatchToHandler(options);
+  }
+
+  let fingerprint;
+  let freshChart;
+  try {
+    // A chart just read from SQL in this request is already authorized. A Redis
+    // copy is not fingerprinted: its TTL is two hours, so notes may have changed.
+    freshChart = reusableDatabaseChart(options.patientData, clinicalContext);
+    if (!freshChart) {
+      freshChart = await fetchFullPatientData(
+        pool, clinicalContext.patientId, clinicalContext.practiceId,
+      );
+      await savePatientData(clinicalContext.practiceId, clinicalContext.patientId, freshChart);
+    }
+    fingerprint = await answerCache.chartFingerprint(pool, clinicalContext, freshChart);
+  } catch {
+    return dispatchToHandler(options);
+  }
+  const key = answerCache.cacheKey(
+    clinicalContext, questionKey, fingerprint, doctorPreferences,
+  );
+  const cached = await answerCache.readClinicalAnswer(key);
+  if (cached) {
+    try {
+      const currentFingerprint = await answerCache.chartFingerprint(
+        pool, clinicalContext, freshChart,
+      );
+      const active = await options.assertContextActive?.(options.expectedEpoch);
+      if (currentFingerprint === fingerprint && active?.ok) {
+        logInfo("rag.answer_cache", { hit: true });
+        return cached;
+      }
+    } catch {
+      // Current chart cannot be verified: let the normal request path handle it.
+    }
+  }
+
+  logInfo("rag.answer_cache", { hit: false });
+
+  const summaryReferences = [];
+  let usedToolNames = [];
+  const result = await dispatchToHandler({
+    ...options,
+    patientData: freshChart,
+    history: questionKey.startsWith("exact:") ? history : [],
+    onSummaryEvidence: (references, names) => {
+      summaryReferences.push(...(references || []));
+      usedToolNames = names || [];
+    },
+  });
+  if (answerCache.isCacheableAnswer(result, summaryReferences, usedToolNames)) {
+    try {
+      const currentFingerprint = await answerCache.chartFingerprint(
+        pool, clinicalContext, freshChart,
+      );
+      const active = await options.assertContextActive?.(options.expectedEpoch);
+      if (currentFingerprint === fingerprint && active?.ok &&
+          typeof options.onCacheCandidate === "function") {
+        options.onCacheCandidate({ key, answer: result, summaryReferences, usedToolNames });
+      }
+    } catch {
+      // Cache writes are optional; do not change the clinician's answer.
+    }
+  }
+  return result;
+}
+
+// =====================================================
+// AUTHORIZED PATIENT CHART LOADER
+// =====================================================
+// Expects a trusted ClinicalContext (actor + practice + patient already
+// authorized for this request). Does not rebuild authz or invent encounter.
+
+async function loadAuthorizedPatientChart(pool, clinicalContext) {
+  if (!hasAuthorizedPatientScope(clinicalContext)) {
+    throw new AuthorizationError(403, "Access denied");
+  }
+
+  const { practiceId, patientId } = clinicalContext;
+
+  let patientData = await getPatientData(practiceId, patientId);
+
+  if (!chartMatchesAuthorizedContext(patientData, clinicalContext)) {
+    logInfo("patient.chart.fetch", { source: "db" });
+    patientData = await fetchFullPatientData(pool, patientId, practiceId);
+    await savePatientData(practiceId, patientId, patientData);
+  } else {
+    logInfo("patient.chart.fetch", { source: "cache" });
+  }
+
+  return patientData;
+}
+
+function sendAuthError(res, err) {
+  const status = err.status || 403;
+  return res.status(status).json({
+    success: false,
+    message: err.message || "Access denied",
+  });
+}
+
+function sessionNotFound(res) {
+  return res.status(404).json({
+    success: false,
+    message: "Session not found",
+  });
+}
+
+function staleContextResponse(res, transition) {
+  return res.status(transition.status || 409).json({
+    success: false,
+    message: transition.message || "Clinical context epoch is out of date",
+    contextEpoch: transition.epoch ?? null,
+    patientId: transition.patientId ?? null,
+  });
+}
+
+function allowsNamedPatientClinicalBind(intent) {
+  return (
+    intent === INTENTS.WORKFLOW_ACTION || intent === INTENTS.CLINICAL_ACTION
+  );
+}
+
+function mapPatientSearchOptions(results = []) {
+  return results.map((p) => ({
+    patientId: p.patient_id,
+    mrn: p.mrn,
+    name: `${p.first_name || ""} ${p.last_name || ""}`.trim(),
+    dob: p.dob,
+    gender: p.gender,
+    patientType: p.patient_type,
+  }));
+}
+
+/**
+ * Practice-scoped named-patient bind for clinical writes when the session has
+ * no patient yet but the prompt names one (e.g. "sign today Wright, Samuel note").
+ * Reuses findPatients + authorizePatientInContext + durable epoch CAS.
+ */
+async function bindNamedPatientForClinicalAction({
+  pool,
+  prompt,
+  practiceId,
+  practiceContext,
+  dbSessionId,
+  userId,
+  activeEpoch,
+  bodyEncounterId = null,
+}) {
+  const named = await resolveNamedPatientFromPrompt(pool, prompt, practiceId);
+  if (named.status !== "unique") {
+    return { named, bound: false };
+  }
+
+  const nextEpoch = incrementEpoch(activeEpoch);
+  const clinicalContext = await authorizePatientInContext(
+    pool,
+    practiceContext,
+    named.patient.patient_id,
+    {
+      epoch: nextEpoch,
+      encounterId: bodyEncounterId || null,
+    },
+  );
+  const activeSessionContext = deriveSessionContext({
+    patientId: named.patient.patient_id,
+    encounterId: clinicalContext.encounterId,
+  });
+  const casRow = await compareAndAdvanceContextEpoch({
+    sessionId: dbSessionId,
+    userId,
+    expectedEpoch: activeEpoch,
+    nextEpoch,
+    patientId: named.patient.patient_id,
+    sessionContext: activeSessionContext,
+    encounterId: clinicalContext.encounterId,
+  });
+  if (!casRow) {
+    return { named, bound: false, stale: true };
+  }
+
+  return {
+    named,
+    bound: true,
+    clinicalContext,
+    activePatientId: String(named.patient.patient_id),
+    activeEpoch: nextEpoch,
+    activeSessionContext,
+  };
+}
+
+/**
+ * After a long Gemini call, ensure Redis + durable DB epochs still match the
+ * generation's epoch. Prevents old responses from binding after a switch.
+ */
+async function assertEpochStillActive(
+  sessionId,
+  userId,
+  expectedEpoch,
+  dbSessionId = null,
+) {
+  const latest = await getOwnedSession(sessionId, userId);
+  if (!latest) return { ok: false, reason: "missing" };
+
+  const redisEpoch = readSessionEpoch(latest);
+  if (redisEpoch !== expectedEpoch) {
+    return {
+      ok: false,
+      reason: "stale",
+      epoch: redisEpoch,
+      patientId: latest.patientId,
+    };
+  }
+
+  if (dbSessionId) {
+    const dbRow = await getChatSession(dbSessionId, userId);
+    if (!dbRow) return { ok: false, reason: "missing" };
+    const durableEpoch = readDurableEpoch(dbRow);
+    if (durableEpoch !== expectedEpoch) {
+      return {
+        ok: false,
+        reason: "stale",
+        epoch: durableEpoch,
+        patientId: dbRow.patient_id,
+      };
+    }
+  }
+
+  return { ok: true, session: latest };
+}
+
+// =====================================================
+// MAIN CHAT — generateWithHistory
+// =====================================================
+
+const updateDoctorPreferences = async (req, res) => {
+  const userId = req.user?.id;
+  if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+  try {
+    const result = await agentMemory.saveDoctorPreferences({
+      userId,
+      preferences: req.body?.preferences,
+    });
+    if (!result.accepted) {
+      return res.status(503).json({ success: false, message: "Doctor preference memory is disabled" });
+    }
+    return res.status(result.saved ? 200 : 202).json({
+      success: true,
+      status: result.saved ? "saved" : "pending",
+      preferences: result.preferences,
+    });
+  } catch (error) {
+    if (/preferences|preference|Unsupported|At least one/.test(error.message || "")) {
+      return res.status(400).json({ success: false, message: error.message });
+    }
+    logError("doctor.preferences.save", error);
+    return res.status(502).json({ success: false, message: "Doctor preference memory is unavailable" });
+  }
+};
+
+const generateWithHistory = async (req, res) => {
+  try {
+    const pool = await db.getPool();
+
+    const {
+      prompt,
+      sessionId,
+      patientId,
+      dbSessionId: clientDbSessionId,
+      encounterId: bodyEncounterId,
+    } = req.body;
+
+    // Authenticated identity from JWT only — never trust body/query userId
+    const userId = req.user?.id;
+    // Forward same Bearer token to main-backend APIs on confirmed writes
+    const authToken =
+      require("../services/backendApiClient").extractBearerToken(
+        req.headers?.authorization,
+      );
+
+    if (!prompt?.trim()) return res.json({ success: false, message: "Prompt is required" });
+    if (!userId)          return res.json({ success: false, message: "User ID is required" });
+
+    if (!prompt || !prompt.trim()) {
+      return res.json({
+        success: false,
+        message: "Prompt is required",
+      });
+    }
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    // Trusted practice scope for patient-context chatbot operations.
+    // Reuses authorizationService via clinicalContextService.
+    const practiceContext = await buildAuthorizedPracticeContext(pool, req);
+    const practiceId = practiceContext.practiceId;
+    req.clinicalContext = practiceContext;
+
+    // Intent classification happens BEFORE patient-context validation.
+    // hasPatientContext is true only when a patient is already bound — never
+    // merely because a (possibly general) sessionId exists.
+    let historyForClassify = [];
+    let earlySessionPatientId = null;
+    if (sessionId) {
+      try {
+        const earlySession = await getOwnedSession(sessionId, userId);
+        if (earlySession?.patientId) {
+          earlySessionPatientId = earlySession.patientId;
+        }
+        if (earlySession?.history?.length) {
+          historyForClassify = buildActiveEpochPromptHistory(
+            earlySession.history,
+            readSessionEpoch(earlySession),
+          ).slice(-8);
+        }
+      } catch {
+        // classification still works without history
+      }
+    }
+    const hasPatientContext = Boolean(patientId || earlySessionPatientId);
+    // Text match only. A patient must still be authorized before any row is read.
+    const demographicRequest = detectDemographicQuestion(prompt);
+    // Memory is keyed by the authenticated clinician only. No chat text, patient
+    // identifiers, chart data, or encounter content is sent to Agent Platform.
+    // Demographic answers are templated, so they do not need preference memory.
+    const doctorPreferences = demographicRequest
+      ? {}
+      : await agentMemory.getDoctorPreferences(userId);
+    const reviewedQuestion = !demographicRequest && hasPatientContext
+      ? answerCache.cacheableQuestion(prompt, { intent: INTENTS.CLINICAL_QA }, [])
+      : null;
+    const classification = demographicRequest
+      ? await classifyIntentForTurn(prompt, {
+          hasPatientContext: true,
+          history: historyForClassify,
+          useGemini: false,
+        })
+      : reviewedQuestion && !reviewedQuestion.startsWith("exact:")
+      ? createIntentResult({
+          intent: INTENTS.CLINICAL_QA,
+          source: "reviewed_question",
+          reason: "reviewed standalone clinical question",
+        })
+      : await classifyIntentForTurn(prompt, {
+          hasPatientContext,
+          history: historyForClassify,
+          // Tests/CI can disable with INTENT_USE_GEMINI=0
+          useGemini: process.env.INTENT_USE_GEMINI !== "0",
+        });
+    req.intentClassification = classification;
+    logInfo("intent.classified", {
+      intent: classification.intent,
+      confidence: classification.confidence,
+      riskLevel: classification.riskLevel,
+      actionRequested: classification.actionRequested,
+      source: classification.source,
+      hasPatientContext,
+    });
+
+    // =====================================================
+    // EXISTING SESSION
+    // =====================================================
+
+    if (sessionId) {
+      let session = await getOwnedSession(sessionId, userId);
+
+      // ============================================
+      // RESTORE EXPIRED REDIS SESSION (owner only)
+      // ============================================
+
+      if (!session) {
+        logInfo("session.restore", { source: "db" });
+
+        const dbChatSession = await getChatSessionByRedisId(sessionId, userId);
+
+        if (!dbChatSession) {
+          // Missing or owned by another user — do not fall through to create
+          return sessionNotFound(res);
+        }
+
+        const oldMessages = await getOwnedChatMessages(dbChatSession.id, userId);
+        if (!oldMessages) {
+          return sessionNotFound(res);
+        }
+
+        // Preserve per-message epoch metadata — do not stamp with session epoch
+        const rebuiltHistory = oldMessages.map(mapDbMessageToHistoryTurn);
+
+        const restoredEpoch = readDurableEpoch(dbChatSession);
+        const restoredContext = readSessionContext(dbChatSession);
+        await createSession({
+          sessionId,
+          userId,
+          patientId: dbChatSession.patient_id || null,
+          history: rebuiltHistory,
+          metadata: {
+            dbSessionId: dbChatSession.id,
+            practiceId,
+            // Durable epoch from PostgreSQL survives Redis expiry
+            contextEpoch: restoredEpoch,
+            sessionContext: restoredContext,
+          },
+        });
+
+        session = await getOwnedSession(sessionId, userId);
+        if (!session) {
+          return sessionNotFound(res);
+        }
+      }
+
+      const dbSessionId = session?.metadata?.dbSessionId;
+      const sessionPracticeId = session?.metadata?.practiceId;
+      const clientEpoch = parseClientEpoch(req.body);
+
+      // Confirm DB session still owned before writing messages
+      if (!dbSessionId) {
+        return sessionNotFound(res);
+      }
+
+      const ownedDbSession = await getChatSession(dbSessionId, userId);
+      if (!ownedDbSession) {
+        return sessionNotFound(res);
+      }
+
+      // Durable SoT for epoch/patient — reconcile Redis if they drifted.
+      // patient_id may be null for general / practice sessions (Phase 0).
+      const durableEpoch = readDurableEpoch(ownedDbSession);
+      const durablePatientId = ownedDbSession.patient_id || null;
+      const durableSessionContext = readSessionContext(ownedDbSession);
+
+      const redisPatientKey =
+        session.patientId == null ? null : String(session.patientId);
+      const durablePatientKey =
+        durablePatientId == null ? null : String(durablePatientId);
+
+      if (
+        readSessionEpoch(session) !== durableEpoch ||
+        redisPatientKey !== durablePatientKey ||
+        readSessionContext(session) !== durableSessionContext
+      ) {
+        session = await updateOwnedSession(sessionId, userId, {
+          patientId: durablePatientId,
+          metadata: {
+            ...(session.metadata || {}),
+            practiceId,
+            contextEpoch: durableEpoch,
+            sessionContext: durableSessionContext,
+          },
+        });
+        if (!session) {
+          return sessionNotFound(res);
+        }
+      }
+
+      const sessionPatientId = durablePatientId;
+      const sessionEpoch = durableEpoch;
+
+      // Bind practice for the life of the session once set
+      if (
+        sessionPracticeId &&
+        String(sessionPracticeId) !== String(practiceId)
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "Practice does not match the active chat session",
+        });
+      }
+
+      const transition = resolvePatientContextTransition({
+        sessionPatientId,
+        requestPatientId: patientId,
+        sessionEpoch,
+        clientEpoch,
+      });
+
+      if (transition.type === "stale") {
+        return staleContextResponse(res, transition);
+      }
+
+      let activePatientId = sessionPatientId;
+      let activeEpoch = sessionEpoch;
+      let switched = false;
+      let clinicalContext = practiceContext;
+      let activeSessionContext = durableSessionContext;
+
+      if (transition.type === "switch") {
+        // Authorize BEFORE durable CAS so failed authz never advances epoch
+        // Patient switch / bind clears prior encounter unless body supplies a new one
+        clinicalContext = await authorizePatientInContext(
+          pool,
+          practiceContext,
+          transition.toPatientId,
+          {
+            epoch: transition.nextEpoch,
+            encounterId: bodyEncounterId || null,
+          },
+        );
+
+        activeSessionContext = deriveSessionContext({
+          patientId: transition.toPatientId,
+          encounterId: clinicalContext.encounterId,
+        });
+
+        const casRow = await compareAndAdvanceContextEpoch({
+          sessionId: dbSessionId,
+          userId,
+          expectedEpoch: transition.previousEpoch,
+          nextEpoch: transition.nextEpoch,
+          patientId: transition.toPatientId,
+          sessionContext: activeSessionContext,
+          encounterId: clinicalContext.encounterId,
+        });
+
+        if (!casRow) {
+          const latestDb = await getChatSession(dbSessionId, userId);
+          return staleContextResponse(res, {
+            status: 409,
+            message: "Clinical context changed during patient switch",
+            epoch: latestDb ? readDurableEpoch(latestDb) : transition.previousEpoch,
+            patientId: latestDb?.patient_id || sessionPatientId,
+          });
+        }
+
+        activePatientId = transition.toPatientId;
+        activeEpoch = transition.nextEpoch;
+        switched = true;
+        logInfo("session.patient_switch", {
+          from: transition.fromPatientId,
+          to: activePatientId,
+          epoch: activeEpoch,
+          sessionContext: activeSessionContext,
+        });
+      } else if (activePatientId) {
+        const sessionEncounterId = session?.metadata?.encounterId || null;
+        clinicalContext = await authorizePatientInContext(
+          pool,
+          practiceContext,
+          activePatientId,
+          {
+            epoch: activeEpoch,
+            encounterId: bodyEncounterId || sessionEncounterId || null,
+          },
+        );
+        activeSessionContext = deriveSessionContext({
+          patientId: activePatientId,
+          encounterId: clinicalContext.encounterId,
+        });
+      } else {
+        // Patient-free continue — practice context only; never inherit chart tools
+        clinicalContext = practiceContext;
+        if (
+          classification.intent === INTENTS.PRACTICE_WORKFLOW ||
+          classification.intent === INTENTS.BULK_ACTION ||
+          detectBulkMarkSeenIntent(prompt) ||
+          detectBulkSidelistIntent(prompt) ||
+          detectBulkAssignIntent(prompt) ||
+          detectBulkMedicalCodesIntent(prompt) ||
+          detectBulkClinicalSummaryExtractionIntent(prompt)
+        ) {
+          activeSessionContext = SESSION_CONTEXTS.PRACTICE;
+        } else {
+          activeSessionContext = SESSION_CONTEXTS.NONE;
+        }
+
+        // Patient-required intents without a bound patient → ask to select
+        // BULK_ACTION / PRACTICE_WORKFLOW are practice-scoped — do not block.
+        // Clinical writes that explicitly name a patient may bind after search.
+        if (
+          classification.intent !== INTENTS.PRACTICE_WORKFLOW &&
+          classification.intent !== INTENTS.BULK_ACTION &&
+          !detectBulkMarkSeenIntent(prompt) &&
+          !detectBulkSidelistIntent(prompt) &&
+          !detectBulkAssignIntent(prompt) &&
+          !detectBulkMedicalCodesIntent(prompt) &&
+          !detectBulkClinicalSummaryExtractionIntent(prompt) &&
+          (intentRequiresPatient(classification.intent) ||
+            intentAllowsChartTools(classification.intent))
+        ) {
+          let namedBindAttempted = false;
+          if (allowsNamedPatientClinicalBind(classification.intent)) {
+            namedBindAttempted = true;
+            let bindResult;
+            try {
+              bindResult = await bindNamedPatientForClinicalAction({
+                pool,
+                prompt,
+                practiceId,
+                practiceContext,
+                dbSessionId,
+                userId,
+                activeEpoch,
+                bodyEncounterId,
+              });
+            } catch (err) {
+              if (err instanceof AuthorizationError) {
+                return sendAuthError(res, err);
+              }
+              throw err;
+            }
+
+            if (bindResult.stale) {
+              const latestDb = await getChatSession(dbSessionId, userId);
+              return staleContextResponse(res, {
+                status: 409,
+                message: "Clinical context changed during patient bind",
+                epoch: latestDb
+                  ? readDurableEpoch(latestDb)
+                  : activeEpoch,
+                patientId: latestDb?.patient_id || null,
+              });
+            }
+
+            if (bindResult.bound) {
+              clinicalContext = bindResult.clinicalContext;
+              activePatientId = bindResult.activePatientId;
+              activeEpoch = bindResult.activeEpoch;
+              activeSessionContext = bindResult.activeSessionContext;
+              switched = true;
+              logInfo("session.patient_bind_from_prompt", {
+                to: activePatientId,
+                epoch: activeEpoch,
+                sessionContext: activeSessionContext,
+              });
+            } else if (bindResult.named?.status === "ambiguous") {
+              const savedUserMulti = await saveOwnedChatMessage({
+                sessionId: dbSessionId,
+                userId,
+                role: "user",
+                content: prompt,
+                contextEpoch: activeEpoch,
+              });
+              if (!savedUserMulti) return sessionNotFound(res);
+              const multiMsg =
+                "Multiple patients found. Please select the correct patient.";
+              const savedAssistantMulti = await saveOwnedChatMessage({
+                sessionId: dbSessionId,
+                userId,
+                role: "assistant",
+                content: multiMsg,
+                contextEpoch: activeEpoch,
+              });
+              if (!savedAssistantMulti) return sessionNotFound(res);
+              const multiHistory = [
+                ...(session.history || []),
+                createHistoryTurn({
+                  role: "user",
+                  content: prompt,
+                  contextEpoch: activeEpoch,
+                }),
+                createHistoryTurn({
+                  role: "assistant",
+                  content: multiMsg,
+                  contextEpoch: activeEpoch,
+                }),
+              ];
+              await updateOwnedSession(sessionId, userId, {
+                patientId: null,
+                history: multiHistory,
+                metadata: {
+                  ...(session.metadata || {}),
+                  practiceId,
+                  contextEpoch: activeEpoch,
+                  sessionContext: activeSessionContext,
+                  encounterId: null,
+                },
+              });
+              return res.json({
+                success: true,
+                message: "Multiple patients found",
+                result: multiMsg,
+                sessionId,
+                patient: null,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+                intent: classification.intent,
+                options: mapPatientSearchOptions(bindResult.named.results),
+              });
+            } else if (bindResult.named?.status === "not_found") {
+              const savedUserMissing = await saveOwnedChatMessage({
+                sessionId: dbSessionId,
+                userId,
+                role: "user",
+                content: prompt,
+                contextEpoch: activeEpoch,
+              });
+              if (!savedUserMissing) return sessionNotFound(res);
+              const missingMsg =
+                "No patient found matching that name in your practice.";
+              const savedAssistantMissing = await saveOwnedChatMessage({
+                sessionId: dbSessionId,
+                userId,
+                role: "assistant",
+                content: missingMsg,
+                contextEpoch: activeEpoch,
+              });
+              if (!savedAssistantMissing) return sessionNotFound(res);
+              const missingHistory = [
+                ...(session.history || []),
+                createHistoryTurn({
+                  role: "user",
+                  content: prompt,
+                  contextEpoch: activeEpoch,
+                }),
+                createHistoryTurn({
+                  role: "assistant",
+                  content: missingMsg,
+                  contextEpoch: activeEpoch,
+                }),
+              ];
+              await updateOwnedSession(sessionId, userId, {
+                patientId: null,
+                history: missingHistory,
+                metadata: {
+                  ...(session.metadata || {}),
+                  practiceId,
+                  contextEpoch: activeEpoch,
+                  sessionContext: activeSessionContext,
+                  encounterId: null,
+                },
+              });
+              return res.json({
+                success: false,
+                message: "No patient found",
+                result: missingMsg,
+                sessionId,
+                patient: null,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+                intent: classification.intent,
+              });
+            }
+            // no_query → fall through to ask-to-select (ordinary chart Q&A unchanged)
+          }
+
+          if (!activePatientId) {
+            const savedUserNeedPatient = await saveOwnedChatMessage({
+              sessionId: dbSessionId,
+              userId,
+              role: "user",
+              content: prompt,
+              contextEpoch: activeEpoch,
+            });
+            if (!savedUserNeedPatient) return sessionNotFound(res);
+
+            const needPatientMsg =
+              namedBindAttempted &&
+              allowsNamedPatientClinicalBind(classification.intent)
+                ? "Please select a patient first, or include the patient's name (e.g. Last, First) in your request."
+                : NO_PATIENT_MESSAGE;
+            const savedAssistantNeed = await saveOwnedChatMessage({
+              sessionId: dbSessionId,
+              userId,
+              role: "assistant",
+              content: needPatientMsg,
+              contextEpoch: activeEpoch,
+            });
+            if (!savedAssistantNeed) return sessionNotFound(res);
+
+            const needHistory = [
+              ...(session.history || []),
+              createHistoryTurn({
+                role: "user",
+                content: prompt,
+                contextEpoch: activeEpoch,
+              }),
+              createHistoryTurn({
+                role: "assistant",
+                content: needPatientMsg,
+                contextEpoch: activeEpoch,
+              }),
+            ];
+            await updateOwnedSession(sessionId, userId, {
+              patientId: null,
+              history: needHistory,
+              metadata: {
+                ...(session.metadata || {}),
+                practiceId,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+                encounterId: null,
+              },
+            });
+            await updateChatSession(
+              dbSessionId,
+              { sessionContext: activeSessionContext },
+              userId,
+            );
+
+            return res.json({
+              success: true,
+              result: needPatientMsg,
+              sessionId,
+              patient: null,
+              contextEpoch: activeEpoch,
+              sessionContext: activeSessionContext,
+              intent: classification.intent,
+            });
+          }
+        }
+      }
+
+      req.clinicalContext = clinicalContext;
+
+      // Load chart only when patient is authorized — never for NONE/PRACTICE.
+      // Demographic questions read one patients row and skip chart, cache, and indexing.
+      let patientData = {
+        patient: null,
+        encounters: [],
+        notes: [],
+        compressedSummary: "",
+        practiceId,
+      };
+      let demographicAnswer = null;
+      if (
+        demographicRequest &&
+        hasPatientContext &&
+        hasAuthorizedPatientScope(clinicalContext)
+      ) {
+        demographicAnswer = await answerDemographicQuestion(
+          pool,
+          clinicalContext,
+          demographicRequest,
+        );
+        patientData.patient = demographicAnswer.patient;
+      } else if (hasAuthorizedPatientScope(clinicalContext)) {
+        patientData = await loadAuthorizedPatientChart(pool, clinicalContext);
+        try {
+          await scheduleClinicalIndexes(pool, clinicalContext);
+        } catch (error) {
+          logError("rag.initial_index", error);
+        }
+      }
+
+      const nextMetadata = {
+        ...(session.metadata || {}),
+        practiceId,
+        contextEpoch: activeEpoch,
+        sessionContext: activeSessionContext,
+        encounterId: switched
+          ? clinicalContext.encounterId || null
+          : hasAuthorizedPatientScope(clinicalContext)
+            ? clinicalContext.encounterId ||
+              session?.metadata?.encounterId ||
+              null
+            : null,
+      };
+
+      const sessionUpdate = await updateOwnedSession(sessionId, userId, {
+        patientId: activePatientId,
+        metadata: nextMetadata,
+      });
+      if (!sessionUpdate) {
+        return sessionNotFound(res);
+      }
+      if (
+        activeSessionContext !== durableSessionContext ||
+        (activePatientId && !durablePatientId)
+      ) {
+        await updateChatSession(
+          dbSessionId,
+          {
+            sessionContext: activeSessionContext,
+            ...(activePatientId ? { patientId: activePatientId } : {}),
+          },
+          userId,
+        );
+      }
+
+      // ============================================
+      // DISPATCH
+      // ============================================
+
+      const savedUser = await saveOwnedChatMessage({
+        sessionId: dbSessionId,
+        userId,
+        role: "user",
+        content: prompt,
+        contextEpoch: activeEpoch,
+      });
+      if (!savedUser) {
+        return sessionNotFound(res);
+      }
+
+      // SC-21: only active-epoch turns reach Gemini / tools / handlers
+      const promptHistory = buildActiveEpochPromptHistory(
+        session.history || [],
+        activeEpoch,
+      );
+
+      let cacheCandidate = null;
+      let worklistCollection = null;
+      const result = demographicAnswer
+        ? demographicAnswer.text
+        : await dispatchWithClinicalAnswerCache({
+        patientData,
+        history: promptHistory,
+        prompt,
+        classification,
+        clinicalContext,
+        pool,
+        expectedEpoch: activeEpoch,
+        assertContextActive: (expected) =>
+          assertEpochStillActive(sessionId, userId, expected, dbSessionId),
+        authToken,
+        doctorPreferences,
+        collectionRef: session?.metadata?.lastWorklistCollection || null,
+        onCacheCandidate: (candidate) => { cacheCandidate = candidate; },
+        onSummaryEvidence: (evidence) => {
+          if (evidence?.type === "practice_worklist_collection") {
+            worklistCollection = evidence.collectionRef || null;
+          }
+        },
+      });
+
+      // Drop stale async results if a concurrent switch advanced the epoch
+      const epochGuard = await assertEpochStillActive(
+        sessionId,
+        userId,
+        activeEpoch,
+        dbSessionId,
+      );
+      if (!epochGuard.ok) {
+        if (epochGuard.reason === "missing") {
+          return sessionNotFound(res);
+        }
+        return staleContextResponse(res, {
+          status: 409,
+          message: "Clinical context changed during generation",
+          epoch: epochGuard.epoch,
+          patientId: epochGuard.patientId,
+        });
+      }
+
+      const savedAssistant = await saveOwnedChatMessage({
+        sessionId: dbSessionId,
+        userId,
+        role: "assistant",
+        content: result,
+        contextEpoch: activeEpoch,
+      });
+      if (!savedAssistant) {
+        return sessionNotFound(res);
+      }
+      if (cacheCandidate) {
+        await answerCache.writeClinicalAnswer(
+          cacheCandidate.key, cacheCandidate.answer,
+          cacheCandidate.summaryReferences, cacheCandidate.usedToolNames,
+        );
+      }
+
+      const latestSession = epochGuard.session;
+      const chatHistory = [
+        ...(latestSession.history || session.history || []),
+        createHistoryTurn({
+          role: "user",
+          content: prompt,
+          contextEpoch: activeEpoch,
+        }),
+        createHistoryTurn({
+          role: "assistant",
+          content: result,
+          contextEpoch: activeEpoch,
+        }),
+      ];
+
+      await updateOwnedSession(sessionId, userId, {
+        patientId: activePatientId,
+        history: chatHistory,
+        metadata: {
+          ...(latestSession.metadata || {}),
+          practiceId,
+          contextEpoch: activeEpoch,
+          sessionContext: activeSessionContext,
+          ...(worklistCollection
+            ? { lastWorklistCollection: worklistCollection }
+            : {}),
+        },
+      });
+      await updateChatSession(dbSessionId, {}, userId);
+
+      return res.json({
+        success: true,
+        result,
+        sessionId,
+        patient: patientData.patient || null,
+        contextEpoch: activeEpoch,
+        sessionContext: activeSessionContext,
+        ...(worklistCollection ? { collectionRef: worklistCollection } : {}),
+      });
+    }
+
+    // ── FIRST MESSAGE ─────────────────────────────────────────────────────────
+
+    const isPatientFreeKnowledgeIntent =
+      classification.intent === INTENTS.GENERAL ||
+      classification.intent === INTENTS.APP_KNOWLEDGE ||
+      classification.intent === INTENTS.MEDICAL_KNOWLEDGE;
+
+    // Durable general / knowledge session without a selected patient
+    if (isPatientFreeKnowledgeIntent && !patientId) {
+      const newSessionId = randomUUID();
+      const newSessionEpoch = initialEpoch();
+      const sessionContext = SESSION_CONTEXTS.NONE;
+      const promptWithPrefs = `${prompt}${agentMemory.preferencesInstruction(doctorPreferences)}`;
+
+      const dbChatSession = await createChatSession({
+        patientId: null,
+        title: prompt.slice(0, 60),
+        createdBy: userId,
+        redisSessionId: newSessionId,
+        contextEpoch: newSessionEpoch,
+        sessionContext,
+      });
+
+      if (!dbChatSession?.id) {
+        return res.status(500).json({
+          success: false,
+          message: "Something went wrong",
+        });
+      }
+
+      const result = await aiChatEngine.runChatEngine(
+        buildGeneralAssistantPrompt({ prompt: promptWithPrefs, history: [] }),
+      );
+
+      await createSession({
+        sessionId: newSessionId,
+        userId,
+        patientId: null,
+        history: [
+          createHistoryTurn({
+            role: "user",
+            content: prompt,
+            contextEpoch: newSessionEpoch,
+          }),
+          createHistoryTurn({
+            role: "assistant",
+            content: result,
+            contextEpoch: newSessionEpoch,
+          }),
+        ],
+        metadata: {
+          dbSessionId: dbChatSession.id,
+          practiceId,
+          contextEpoch: newSessionEpoch,
+          sessionContext,
+          encounterId: null,
+        },
+      });
+
+      await saveOwnedChatMessage({
+        sessionId: dbChatSession.id,
+        userId,
+        role: "user",
+        content: prompt,
+        contextEpoch: newSessionEpoch,
+      });
+      await saveOwnedChatMessage({
+        sessionId: dbChatSession.id,
+        userId,
+        role: "assistant",
+        content: result,
+        contextEpoch: newSessionEpoch,
+      });
+
+      return res.json({
+        success: true,
+        result,
+        sessionId: newSessionId,
+        patient: null,
+        contextEpoch: newSessionEpoch,
+        sessionContext,
+        intent: classification.intent,
+        riskLevel: classification.riskLevel,
+      });
+    }
+
+    // PRACTICE_WORKFLOW without patient — durable PRACTICE session + read-only worklist
+    if (classification.intent === INTENTS.PRACTICE_WORKFLOW && !patientId) {
+      const newSessionId = randomUUID();
+      const newSessionEpoch = initialEpoch();
+      const sessionContext = SESSION_CONTEXTS.PRACTICE;
+
+      const dbChatSession = await createChatSession({
+        patientId: null,
+        title: prompt.slice(0, 60),
+        createdBy: userId,
+        redisSessionId: newSessionId,
+        contextEpoch: newSessionEpoch,
+        sessionContext,
+      });
+
+      if (!dbChatSession?.id) {
+        return res.status(500).json({
+          success: false,
+          message: "Something went wrong",
+        });
+      }
+
+      let collectionRef = null;
+      const worklist = await handlePracticeWorklist({
+        pool,
+        clinicalContext: practiceContext,
+        prompt,
+        history: [],
+      });
+      collectionRef = worklist?.collectionRef || null;
+      const result =
+        worklist?.message || buildPracticeWorkflowResponse(classification);
+
+      await createSession({
+        sessionId: newSessionId,
+        userId,
+        patientId: null,
+        history: [
+          createHistoryTurn({
+            role: "user",
+            content: prompt,
+            contextEpoch: newSessionEpoch,
+          }),
+          createHistoryTurn({
+            role: "assistant",
+            content: result,
+            contextEpoch: newSessionEpoch,
+          }),
+        ],
+        metadata: {
+          dbSessionId: dbChatSession.id,
+          practiceId,
+          contextEpoch: newSessionEpoch,
+          sessionContext,
+          encounterId: null,
+          lastWorklistCollection: collectionRef,
+        },
+      });
+
+      await saveOwnedChatMessage({
+        sessionId: dbChatSession.id,
+        userId,
+        role: "user",
+        content: prompt,
+        contextEpoch: newSessionEpoch,
+      });
+      await saveOwnedChatMessage({
+        sessionId: dbChatSession.id,
+        userId,
+        role: "assistant",
+        content: result,
+        contextEpoch: newSessionEpoch,
+      });
+
+      return res.json({
+        success: true,
+        result,
+        sessionId: newSessionId,
+        patient: null,
+        contextEpoch: newSessionEpoch,
+        sessionContext,
+        intent: classification.intent,
+        riskLevel: classification.riskLevel,
+        collectionRef,
+        executed: false,
+      });
+    }
+
+    // EXTERNAL_TOOL without patient — classify-only stub
+    if (classification.intent === INTENTS.EXTERNAL_TOOL && !patientId) {
+      const result = buildExternalToolResponse();
+      return res.json({
+        success: true,
+        result,
+        intent: classification.intent,
+        riskLevel: classification.riskLevel,
+        executed: false,
+      });
+    }
+
+    // BULK_ACTION without patient — durable PRACTICE session + bulk preview/review
+    if (
+      (classification.intent === INTENTS.BULK_ACTION ||
+        detectBulkMarkSeenIntent(prompt) ||
+        detectBulkSidelistIntent(prompt) ||
+        detectBulkAssignIntent(prompt) ||
+        detectBulkMedicalCodesIntent(prompt) ||
+        detectBulkClinicalSummaryExtractionIntent(prompt)) &&
+      !patientId
+    ) {
+      const newSessionId = randomUUID();
+      const newSessionEpoch = initialEpoch();
+      const sessionContext = SESSION_CONTEXTS.PRACTICE;
+
+      const dbChatSession = await createChatSession({
+        patientId: null,
+        title: prompt.slice(0, 60),
+        createdBy: userId,
+        redisSessionId: newSessionId,
+        contextEpoch: newSessionEpoch,
+        sessionContext,
+      });
+
+      if (!dbChatSession?.id) {
+        return res.status(500).json({
+          success: false,
+          message: "Something went wrong",
+        });
+      }
+
+      const bulkOpts = {
+        pool,
+        clinicalContext: practiceContext,
+        prompt,
+        history: [],
+        contextEpoch: newSessionEpoch,
+        authToken,
+        collectionRef: null,
+        sessionEpoch: newSessionEpoch,
+      };
+      const bulk = detectBulkSidelistIntent(prompt)
+        ? await handleBulkSidelist(bulkOpts)
+        : detectBulkAssignIntent(prompt)
+          ? await handleBulkAssignProvider(bulkOpts)
+          : detectBulkMedicalCodesIntent(prompt)
+            ? await handleBulkMedicalCodes(bulkOpts)
+            : detectBulkClinicalSummaryExtractionIntent(prompt)
+              ? await handleBulkClinicalSummaryExtraction(bulkOpts)
+              : await handleBulkMarkSeen(bulkOpts);
+      const collectionRef = bulk?.collectionRef || null;
+      const result = bulk?.message || buildBulkActionResponse();
+
+      await createSession({
+        sessionId: newSessionId,
+        userId,
+        patientId: null,
+        history: [
+          createHistoryTurn({
+            role: "user",
+            content: prompt,
+            contextEpoch: newSessionEpoch,
+          }),
+          createHistoryTurn({
+            role: "assistant",
+            content: result,
+            contextEpoch: newSessionEpoch,
+          }),
+        ],
+        metadata: {
+          dbSessionId: dbChatSession.id,
+          practiceId,
+          contextEpoch: newSessionEpoch,
+          sessionContext,
+          encounterId: null,
+          lastWorklistCollection: collectionRef,
+        },
+      });
+
+      await saveOwnedChatMessage({
+        sessionId: dbChatSession.id,
+        userId,
+        role: "user",
+        content: prompt,
+        contextEpoch: newSessionEpoch,
+      });
+      await saveOwnedChatMessage({
+        sessionId: dbChatSession.id,
+        userId,
+        role: "assistant",
+        content: result,
+        contextEpoch: newSessionEpoch,
+      });
+
+      return res.json({
+        success: true,
+        result,
+        sessionId: newSessionId,
+        patient: null,
+        contextEpoch: newSessionEpoch,
+        sessionContext,
+        intent: INTENTS.BULK_ACTION,
+        riskLevel: classification.riskLevel || "R1",
+        collectionRef,
+        executed: false,
+        actionRequested: true,
+      });
+    }
+
+    // Named-patient clinical writes (e.g. "sign today Wright, Samuel note") may
+    // resolve a practice-authorized patient before refusing / asking to select.
+    let selectedPatientId = patientId;
+    if (
+      !selectedPatientId &&
+      allowsNamedPatientClinicalBind(classification.intent)
+    ) {
+      const named = await resolveNamedPatientFromPrompt(
+        pool,
+        prompt,
+        practiceId,
+      );
+      if (named.status === "unique") {
+        selectedPatientId = named.patient.patient_id;
+      } else if (named.status === "ambiguous") {
+        return res.json({
+          success: true,
+          message: "Multiple patients found",
+          intent: classification.intent,
+          riskLevel: classification.riskLevel,
+          actionRequested: true,
+          executed: false,
+          options: mapPatientSearchOptions(named.results),
+        });
+      } else if (named.status === "not_found") {
+        return res.json({
+          success: false,
+          message: "No patient found",
+          result:
+            "No patient found matching that name in your practice.",
+          intent: classification.intent,
+          riskLevel: classification.riskLevel,
+          actionRequested: true,
+          executed: false,
+        });
+      }
+      // no_query → fall through to existing refuse / ask-to-select
+    }
+
+    // WORKFLOW / CLINICAL_ACTION without patient session → refuse execution, no writes
+    if (
+      (classification.intent === INTENTS.WORKFLOW_ACTION ||
+        classification.intent === INTENTS.CLINICAL_ACTION) &&
+      !selectedPatientId
+    ) {
+      return res.json({
+        success: true,
+        result: buildWorkflowActionResponse(classification),
+        intent: classification.intent,
+        riskLevel: classification.riskLevel,
+        actionRequested: true,
+        executed: false,
+      });
+    }
+
+    // Patient-required clinical intents without a selected patient — ask to select
+    // Ordinary chart Q&A stays on select-patient (no auto-bind from a name alone).
+    if (
+      !selectedPatientId &&
+      (classification.intent === INTENTS.ENCOUNTER_LIST ||
+        classification.intent === INTENTS.CLINICAL_QA ||
+        classification.intent === INTENTS.CLINICAL_READ ||
+        classification.intent === INTENTS.NOTE ||
+        classification.intent === INTENTS.DISCHARGE ||
+        intentRequiresPatient(classification.intent))
+    ) {
+      // PATIENT_LOOKUP still searches; other patient-required intents ask first
+      if (
+        classification.intent !== INTENTS.PATIENT_LOOKUP &&
+        classification.retrievalScope !== "patient_search"
+      ) {
+        return res.json({
+          success: true,
+          result: NO_PATIENT_MESSAGE,
+          intent: classification.intent,
+          riskLevel: classification.riskLevel,
+        });
+      }
+    }
+
+    // ============================================
+    // PRACTICE-SCOPED SEARCH FLOW
+    // ============================================
+    // Used for PATIENT_LOOKUP and any patient-required intent without patientId.
+
+    if (!selectedPatientId) {
+      const shouldSearch =
+        classification.intent === INTENTS.PATIENT_LOOKUP ||
+        classification.requiresPatient ||
+        classification.retrievalScope === "patient_search";
+
+      if (!shouldSearch) {
+        const result = await aiChatEngine.runChatEngine(
+          buildGeneralAssistantPrompt({ prompt: `${prompt}${agentMemory.preferencesInstruction(doctorPreferences)}` }),
+        );
+        return res.json({
+          success: true,
+          result,
+          intent: classification.intent,
+          riskLevel: classification.riskLevel,
+        });
+      }
+
+      const extracted = await extractPatientQuery(prompt);
+      const results = await findPatients(pool, extracted, practiceId);
+
+      if (!results.length) {
+        return res.json({
+          success: false,
+          message: "No patient found",
+          intent: classification.intent,
+        });
+      }
+
+      if (results.length > 1) {
+        return res.json({
+          success: true,
+          message: "Multiple patients found",
+          intent: classification.intent,
+          options: mapPatientSearchOptions(results),
+        });
+      }
+
+      // Exactly one match — auto-select (no pick-list)
+      selectedPatientId = results[0].patient_id;
+    }
+
+    // ── SESSION CREATION / REUSE ──────────────────────────────────────────────
+
+    const newSessionId = randomUUID();
+
+    // If clientDbSessionId is provided (resumed chat whose Redis expired and
+    // was not found in DB by redis_session_id), reclaim only if owned.
+    let dbChatSession;
+    let historyForDispatch = [];
+    let newSessionEpoch = initialEpoch();
+
+    if (clientDbSessionId) {
+      dbChatSession = await reclaimChatSession(
+        clientDbSessionId,
+        userId,
+        newSessionId,
+      );
+
+      if (!dbChatSession) {
+        return sessionNotFound(res);
+      }
+
+      // Keep patient binding from the owned DB session
+      if (
+        dbChatSession.patient_id &&
+        String(dbChatSession.patient_id) !== String(selectedPatientId)
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "Patient does not match the active chat session",
+        });
+      }
+
+      // Restore durable epoch from PostgreSQL (do not reset to 1)
+      newSessionEpoch = readDurableEpoch(dbChatSession);
+
+      const oldMessages = await getOwnedChatMessages(clientDbSessionId, userId);
+      if (!oldMessages) {
+        return sessionNotFound(res);
+      }
+
+      // Full durable history with per-message epochs (Redis mirror)
+      historyForDispatch = oldMessages.map(mapDbMessageToHistoryTurn);
+
+      logInfo("session.reclaim", { ok: true });
+    } else {
+      dbChatSession = await createChatSession({
+        patientId: selectedPatientId,
+        title: prompt.slice(0, 60),
+        createdBy: userId,
+        redisSessionId: newSessionId,
+        contextEpoch: newSessionEpoch,
+        sessionContext: deriveSessionContext({
+          patientId: selectedPatientId,
+          encounterId: bodyEncounterId || null,
+        }),
+        encounterId: bodyEncounterId || null,
+      });
+    }
+
+    // Authorize after durable epoch is known (new session or reclaim)
+    const clinicalContext = await authorizePatientInContext(
+      pool,
+      practiceContext,
+      selectedPatientId,
+      {
+        epoch: newSessionEpoch,
+        encounterId: bodyEncounterId || null,
+      },
+    );
+    req.clinicalContext = clinicalContext;
+
+    const patientBoundSessionContext = deriveSessionContext({
+      patientId: selectedPatientId,
+      encounterId: clinicalContext.encounterId,
+    });
+
+    let patientData = {
+      patient: null,
+      encounters: [],
+      notes: [],
+      compressedSummary: "",
+      practiceId,
+    };
+    let demographicAnswer = null;
+    if (
+      demographicRequest &&
+      hasPatientContext &&
+      hasAuthorizedPatientScope(clinicalContext)
+    ) {
+      demographicAnswer = await answerDemographicQuestion(
+        pool,
+        clinicalContext,
+        demographicRequest,
+      );
+      patientData.patient = demographicAnswer.patient;
+    } else {
+      patientData = await loadAuthorizedPatientChart(pool, clinicalContext);
+      try { await scheduleClinicalIndexes(pool, clinicalContext); }
+      catch (error) { logError("rag.initial_index", error); }
+    }
+
+    if (!dbChatSession?.id) {
+      return res.status(500).json({
+        success: false,
+        message: "Something went wrong",
+      });
+    }
+
+    const agentPlatformSessionName = demographicAnswer
+      ? null
+      : await agentMemory.createSession({
+          userId,
+          localSessionId: newSessionId,
+        });
+
+    await createSession({
+      sessionId: newSessionId,
+      userId,
+      patientId: selectedPatientId,
+      history: historyForDispatch,
+      metadata: {
+        dbSessionId: dbChatSession.id,
+        practiceId,
+        contextEpoch: newSessionEpoch,
+        sessionContext: patientBoundSessionContext,
+        encounterId: clinicalContext.encounterId || null,
+        ...(agentPlatformSessionName ? { agentPlatformSessionName } : {}),
+      },
+    });
+
+    // ── DISPATCH ──────────────────────────────────────────────────────────────
+
+    const savedUserMsg = await saveOwnedChatMessage({
+      sessionId: dbChatSession.id,
+      userId,
+      role: "user",
+      content: prompt,
+      contextEpoch: newSessionEpoch,
+    });
+    if (!savedUserMsg) {
+      return sessionNotFound(res);
+    }
+
+    const promptHistory = buildActiveEpochPromptHistory(
+      historyForDispatch,
+      newSessionEpoch,
+    );
+
+    let cacheCandidate = null;
+    const result = demographicAnswer
+      ? demographicAnswer.text
+      : await dispatchWithClinicalAnswerCache({
+      patientData,
+      history: promptHistory,
+      prompt,
+      classification,
+      clinicalContext,
+      pool,
+      expectedEpoch: newSessionEpoch,
+      assertContextActive: (expected) =>
+        assertEpochStillActive(
+          newSessionId,
+          userId,
+          expected,
+          dbChatSession.id,
+        ),
+      authToken,
+      doctorPreferences,
+      onCacheCandidate: (candidate) => { cacheCandidate = candidate; },
+    });
+
+    const epochGuard = await assertEpochStillActive(
+      newSessionId,
+      userId,
+      newSessionEpoch,
+      dbChatSession.id,
+    );
+    if (!epochGuard.ok) {
+      if (epochGuard.reason === "missing") {
+        return sessionNotFound(res);
+      }
+      return staleContextResponse(res, {
+        status: 409,
+        message: "Clinical context changed during generation",
+        epoch: epochGuard.epoch,
+        patientId: epochGuard.patientId,
+      });
+    }
+
+    const savedAssistantMsg = await saveOwnedChatMessage({
+      sessionId: dbChatSession.id,
+      userId,
+      role: "assistant",
+      content: result,
+      contextEpoch: newSessionEpoch,
+    });
+    if (!savedAssistantMsg) {
+      return sessionNotFound(res);
+    }
+    if (cacheCandidate) {
+      await answerCache.writeClinicalAnswer(
+        cacheCandidate.key, cacheCandidate.answer,
+        cacheCandidate.summaryReferences, cacheCandidate.usedToolNames,
+      );
+    }
+
+    await updateOwnedSession(newSessionId, userId, {
+      history: [
+        ...historyForDispatch,
+        createHistoryTurn({
+          role: "user",
+          content: prompt,
+          contextEpoch: newSessionEpoch,
+        }),
+        createHistoryTurn({
+          role: "assistant",
+          content: result,
+          contextEpoch: newSessionEpoch,
+        }),
+      ],
+      metadata: {
+        ...(epochGuard.session?.metadata || {}),
+        practiceId,
+        contextEpoch: newSessionEpoch,
+        sessionContext: patientBoundSessionContext,
+      },
+    });
+
+    return res.json({
+      success: true,
+      result,
+      sessionId: newSessionId,
+      patient: patientData.patient,
+      contextEpoch: newSessionEpoch,
+      sessionContext: patientBoundSessionContext,
+    });
+
+  } catch (err) {
+    if (err instanceof AuthorizationError) {
+      return sendAuthError(res, err);
+    }
+    logError("chat.generateWithHistory", err);
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// PRACTICE-SCOPED PATIENT SEARCH (UI patient picker)
+// =====================================================
+
+function parsePatientSearchQuery(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return {};
+
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(trimmed)) {
+    return { patientId: trimmed };
+  }
+
+  // MRN-like tokens: no spaces and contain a digit
+  if (!/\s/.test(trimmed) && /\d/.test(trimmed) && /^[A-Za-z0-9_-]{2,}$/.test(trimmed)) {
+    return { mrn: trimmed };
+  }
+
+  return { name: trimmed };
+}
+
+const searchPatientsForChat = async (req, res) => {
+  try {
+    const pool = await db.getPool();
+    const practiceContext = await buildAuthorizedPracticeContext(pool, req);
+    req.clinicalContext = practiceContext;
+
+    const q =
+      req.query?.q ||
+      req.query?.query ||
+      req.body?.q ||
+      req.body?.query ||
+      "";
+
+    const parsed = parsePatientSearchQuery(q);
+    if (!parsed.patientId && !parsed.mrn && !parsed.name) {
+      return res.json({
+        success: true,
+        patients: [],
+      });
+    }
+
+    const rows = await findPatients(pool, parsed, practiceContext.practiceId);
+
+    const patients = (rows || []).map((p) => ({
+      patientId: p.patient_id,
+      name: `${p.first_name || ""} ${p.last_name || ""}`.trim(),
+      mrn: p.mrn || "",
+      dob: p.dob || "",
+      gender: p.gender || "",
+      patientType: p.patient_type || "",
+    }));
+
+    return res.json({
+      success: true,
+      patients,
+    });
+  } catch (err) {
+    if (err instanceof AuthorizationError) {
+      return sendAuthError(res, err);
+    }
+    logError("chat.searchPatientsForChat", err);
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// PATIENT SEARCH — chatbot patient selector
+// =====================================================
+
+const searchPatients = async (req, res) => {
+  try {
+    const pool = await db.getPool();
+    const { q } = req.query;
+
+    if (!q || q.trim().length < 2) {
+      return res.json({ success: true, patients: [] });
+    }
+
+    const term = q.trim();
+    const conditions = [];
+    const params = [];
+
+    const isoDate   = /^\d{4}-\d{2}-\d{2}$/.test(term);
+    const slashDate = /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(term);
+    const mrnOnly   = /^\d{5,}$/.test(term);
+
+    if (isoDate || slashDate) {
+      conditions.push(`DATE(p.dob) = DATE(?)`);
+      params.push(term);
+    } else if (mrnOnly) {
+      conditions.push(`CAST(e.mrn AS TEXT) ILIKE ?`);
+      params.push(`%${term}%`);
+    } else {
+      let parts = term.includes(",")
+        ? term.split(",").map((p) => p.trim()).filter(Boolean)
+        : term.split(/\s+/).filter(Boolean);
+
+      if (parts.length >= 2) {
+        const nc = parts.map(() =>
+          `(LOWER(COALESCE(p.first_name,'')) ILIKE LOWER(?) OR LOWER(COALESCE(p.last_name,'')) ILIKE LOWER(?))`
+        );
+        conditions.push(`(${nc.join(" AND ")})`);
+        parts.forEach((p) => { params.push(`%${p}%`); params.push(`%${p}%`); });
+      } else {
+        conditions.push(`(
+          LOWER(COALESCE(p.first_name,'')) ILIKE LOWER(?)
+          OR LOWER(COALESCE(p.last_name,'')) ILIKE LOWER(?)
+          OR LOWER(COALESCE(p.first_name,'') || ' ' || COALESCE(p.last_name,'')) ILIKE LOWER(?)
+          OR CAST(e.mrn AS TEXT) ILIKE ?
+        )`);
+        params.push(`%${term}%`, `%${term}%`, `%${term}%`, `%${term}%`);
+      }
+    }
+
+    const sql = `
+      SELECT DISTINCT ON (p.id)
+        p.id AS patient_id, e.mrn,
+        p.first_name, p.last_name, p.dob, p.gender, p.patient_type
+      FROM public.patients p
+      LEFT JOIN public.encounters e ON e.patient_id = p.id
+      WHERE ${conditions.join(" AND ")}
+      ORDER BY p.id LIMIT 10
+    `;
+
+    const [rows] = await pool.execute(sql, params);
+
+    return res.json({
+      success: true,
+      patients: rows.map((p) => ({
+        patientId:   p.patient_id,
+        mrn:         p.mrn || "",
+        firstName:   p.first_name || "",
+        lastName:    p.last_name  || "",
+        name:        `${p.first_name || ""} ${p.last_name || ""}`.trim(),
+        dob:         p.dob || "",
+        gender:      p.gender || "",
+        patientType: p.patient_type || "",
+      })),
+    });
+  } catch (err) {
+    console.log("PATIENT SEARCH ERROR:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
+// =====================================================
+// SIMPLE AI
+// =====================================================
+
+const askAI = async (req, res) => {
+  try {
+    // Generic chatbot path: actor only — no practice/patient chart scope
+    req.clinicalContext = buildActorContext(req);
+    const doctorPreferences = await agentMemory.getDoctorPreferences(req.user.id);
+
+    const result = await aiChatEngine.runChatEngine(
+      buildGeneralAssistantPrompt({
+        prompt: `${req.body.prompt}${agentMemory.preferencesInstruction(doctorPreferences)}`,
+      }),
+    );
+    return res.json({
+      success: true,
+      result,
+    });
+  } catch (err) {
+    if (err instanceof AuthorizationError) {
+      return sendAuthError(res, err);
+    }
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// GET ALL CHAT SESSIONS
+// =====================================================
+
+const getAllChatSessions = async (req, res) => {
+  try {
+    // Authenticated identity from JWT only — ignore query userId
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const sessions = await getChatSessions(userId);
+    return res.json({ success: true, sessions });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// GET SINGLE CHAT SESSION
+// =====================================================
+
+const getSingleChatSession = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    // Authenticated identity from JWT only — ignore query userId
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const session = await getChatSession(sessionId, userId);
+
+    if (!session) {
+      return sessionNotFound(res);
+    }
+
+    const messages = await getOwnedChatMessages(sessionId, userId);
+    if (!messages) {
+      return sessionNotFound(res);
+    }
+
+    // Enrich patient badge fields (sessions table only stores patient_id)
+    let patient = null;
+    if (session.patient_id) {
+      try {
+        const pool = await db.getPool();
+        const [rows] = await pool.execute(
+          `
+          SELECT DISTINCT ON (p.id)
+            p.id AS patient_id,
+            p.first_name,
+            p.last_name,
+            p.dob,
+            p.gender,
+            e.mrn
+          FROM public.patients p
+          LEFT JOIN public.encounters e
+            ON e.patient_id = p.id AND COALESCE(e.is_delete, false) = false
+          WHERE p.id = ?
+          ORDER BY p.id, e.date_of_service DESC NULLS LAST
+          LIMIT 1
+          `,
+          [session.patient_id],
+        );
+        const row = rows?.[0];
+        if (row) {
+          patient = {
+            patientId: row.patient_id,
+            name: `${row.first_name || ""} ${row.last_name || ""}`.trim(),
+            mrn: row.mrn || "",
+            dob: row.dob || "",
+            gender: row.gender || "",
+          };
+        }
+      } catch (enrichErr) {
+        logError("getSingleChatSession.patient_enrich", enrichErr);
+      }
+    }
+
+    return res.json({
+      success: true,
+      session: {
+        ...session,
+        // Backward-compatible flat fields used by the popup badge
+        patient_name: patient?.name || null,
+        patient_mrn: patient?.mrn || null,
+        patient_dob: patient?.dob || null,
+      },
+      patient,
+      messages,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// DELETE CHAT
+// =====================================================
+
+const deleteChat = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    // Authenticated identity from JWT only — ignore query userId
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const deleted = await deleteChatSession(sessionId, userId);
+
+    if (!deleted) {
+      return sessionNotFound(res);
+    }
+
+    return res.json({
+      success: true,
+      message: "Chat deleted",
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// RENAME CHAT TITLE (owner-scoped)
+// =====================================================
+
+const renameChat = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Unauthorized",
+      });
+    }
+
+    const title = String(req.body?.title || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 80);
+
+    if (!title) {
+      return res.status(400).json({
+        success: false,
+        message: "Title is required",
+      });
+    }
+
+    const updated = await updateChatSession(sessionId, { title }, userId);
+
+    if (!updated) {
+      return sessionNotFound(res);
+    }
+
+    return res.json({
+      success: true,
+      message: "Chat renamed",
+      session: {
+        id: updated.id,
+        title: updated.title,
+        updated_at: updated.updated_at,
+      },
+    });
+  } catch (err) {
+    logError("renameChat", err);
+    return res.status(500).json({
+      success: false,
+      message: "Something went wrong",
+    });
+  }
+};
+
+// =====================================================
+// EXPORTS
+// =====================================================
+
+module.exports = {
+  askAI,
+  generateWithHistory,
+  updateDoctorPreferences,
+  searchPatientsForChat,
+  searchPatients,
+  getAllChatSessions,
+  getSingleChatSession,
+  deleteChat,
+  renameChat,
+  // Test / internal: risk-aware dispatch (patient-bound fail-closed)
+  dispatchToHandler,
+  dispatchWithClinicalAnswerCache,
+  runClinicalQaDispatch,
+  PATIENT_BOUND_CLARIFICATION,
+};

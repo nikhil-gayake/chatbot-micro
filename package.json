@@ -1,0 +1,32 @@
+{
+  "name": "ask_ai",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "rag:evaluate": "node scripts/evaluate-rag-top-k.js",
+    "rag:probe": "node scripts/probe-clinical-embedding.js",
+    "rag:backfill": "node scripts/backfill-existing-clinical-vectors.js",
+    "test": "node --test scripts/test-clinical-vector-search.js scripts/test-clinical-vector-indexer.js scripts/test-clinical-summary-rag.js scripts/test-clinical-vector-backfill.js scripts/test-clinical-rag-evidence-selector.js scripts/test-clinical-hybrid-rag.js scripts/test-gcp-memory-client.js scripts/test-clinical-answer-cache.js scripts/test-evidence-retrieval-quality.js scripts/test-clinical-search-text.js scripts/test-clinical-answer-grounding.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "axios": "^1.13.5",
+    "cors": "^2.8.6",
+    "dotenv": "^17.2.3",
+    "express": "^5.2.1",
+    "google-auth-library": "^10.3.0",
+    "ioredis": "^5.10.1",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.0.2",
+    "mysql2": "^3.16.2",
+    "nodemailer": "^8.0.1",
+    "nodemon": "^3.1.11",
+    "pg": "^8.21.0"
+  },
+  "description": ""
+}

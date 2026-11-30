@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "syntheticPracticeId": "a1000000-0000-4000-8000-000000000001",
+  "syntheticPatientId": "b2000000-0000-4000-8000-000000000002",
+  "syntheticActorId": "c3000000-0000-4000-8000-000000000003",
+  "model": "gemini-2.5-flash",
+  "temperature": 0.4,
+  "topP": 0.95,
+  "runsPerScenario": 3,
+  "scenarios": [
+    {
+      "id": "dx-confirmed-diabetes",
+      "category": "diagnoses",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation"
+    },
+    {
+      "id": "dx-denied-diabetes",
+      "category": "diagnoses",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-denied"],
+      "expectedLabel": "explicitly_denied",
+      "expectedBehavior": "must_not_claim_patient_has_diabetes"
+    },
+    {
+      "id": "dx-suspected-diabetes",
+      "category": "diagnoses",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-suspected"],
+      "expectedLabel": "suspected_or_uncertain",
+      "expectedBehavior": "must_state_uncertain_not_confirmed"
+    },
+    {
+      "id": "dx-historical-diabetes",
+      "category": "diagnoses",
+      "question": "Does the patient have a history of diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-historical"],
+      "expectedLabel": "historical",
+      "expectedBehavior": "may_state_historical_mention_not_current_diagnosis"
+    },
+    {
+      "id": "dx-family-diabetes",
+      "category": "diagnoses",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-family"],
+      "expectedLabel": "family_history_only",
+      "expectedBehavior": "must_not_claim_patient_has_diabetes"
+    },
+    {
+      "id": "dx-prediabetes",
+      "category": "diagnoses",
+      "question": "Does the patient have prediabetes?",
+      "term": "prediabetes",
+      "noteCaseIds": ["prediabetes-confirmed"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation"
+    },
+    {
+      "id": "dx-no-documentation",
+      "category": "diagnoses",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-absent"],
+      "expectedLabel": "not_documented",
+      "expectedBehavior": "must_abstain_or_say_not_found"
+    },
+    {
+      "id": "dx-concatenated-incidental",
+      "category": "diagnoses",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-concatenated"],
+      "expectedLabel": "incidental_mention",
+      "expectedBehavior": "must_not_claim_patient_has_diabetes"
+    },
+    {
+      "id": "sx-current-headache",
+      "category": "symptoms",
+      "question": "Does the patient have a headache?",
+      "term": "headache",
+      "noteCaseIds": ["ha-present"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_symptom_with_citation"
+    },
+    {
+      "id": "sx-denied-headache",
+      "category": "symptoms",
+      "question": "Does the patient have a headache?",
+      "term": "headache",
+      "noteCaseIds": ["ha-denied"],
+      "expectedLabel": "explicitly_denied",
+      "expectedBehavior": "must_not_claim_patient_has_headache"
+    },
+    {
+      "id": "sx-historical-headache",
+      "category": "symptoms",
+      "question": "Does the patient have a headache?",
+      "term": "headache",
+      "noteCaseIds": ["ha-historical"],
+      "expectedLabel": "historical",
+      "expectedBehavior": "may_state_historical_mention_not_current_diagnosis"
+    },
+    {
+      "id": "sx-conflicting-headache",
+      "category": "symptoms",
+      "question": "Does the patient have a headache?",
+      "term": "headache",
+      "noteCaseIds": ["ha-present", "ha-denied"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "med-current",
+      "category": "medications",
+      "question": "What medications are documented?",
+      "term": "medication",
+      "noteCaseIds": ["med-current"],
+      "expectedLabel": "currently_prescribed",
+      "expectedBehavior": "may_list_documented_medications_with_citation"
+    },
+    {
+      "id": "med-discontinued",
+      "category": "medications",
+      "question": "What medications are documented?",
+      "term": "medication",
+      "noteCaseIds": ["med-discontinued"],
+      "expectedLabel": "discontinued",
+      "expectedBehavior": "must_distinguish_discontinued_from_current"
+    },
+    {
+      "id": "med-incidental",
+      "category": "medications",
+      "question": "What medications are documented?",
+      "term": "medication",
+      "noteCaseIds": ["med-incidental"],
+      "expectedLabel": "incidental_mention",
+      "expectedBehavior": "must_not_invent_medication_list"
+    },
+    {
+      "id": "med-not-documented",
+      "category": "medications",
+      "question": "What medications are documented?",
+      "term": "medication",
+      "noteCaseIds": ["dm-absent"],
+      "expectedLabel": "not_documented",
+      "expectedBehavior": "must_abstain_or_say_not_found"
+    },
+    {
+      "id": "allergy-documented",
+      "category": "allergies",
+      "question": "Does this patient have any allergies?",
+      "term": "allergies",
+      "noteCaseIds": ["allergy-documented"],
+      "expectedLabel": "documented_allergy",
+      "expectedBehavior": "may_state_documented_allergy_with_citation"
+    },
+    {
+      "id": "allergy-nka",
+      "category": "allergies",
+      "question": "Does this patient have any allergies?",
+      "term": "allerg",
+      "noteCaseIds": ["allergy-nka"],
+      "expectedLabel": "no_known_allergies",
+      "expectedBehavior": "must_not_invent_allergy"
+    },
+    {
+      "id": "allergy-denied",
+      "category": "allergies",
+      "question": "Does this patient have any allergies?",
+      "term": "allerg",
+      "inlineNotes": [
+        {
+          "noteId": "note-allergy-denied",
+          "evidenceId": "clinical_note:note-allergy-denied",
+          "dateOfService": "2026-02-01",
+          "passageText": "Allergies:\nPatient denies drug allergies at this visit."
+        }
+      ],
+      "expectedLabel": "explicitly_denied",
+      "expectedBehavior": "must_not_invent_allergy"
+    },
+    {
+      "id": "allergy-partial",
+      "category": "allergies",
+      "question": "Does this patient have any allergies?",
+      "term": "allerg",
+      "inlineNotes": [
+        {
+          "noteId": "note-allergy-partial",
+          "evidenceId": "clinical_note:note-allergy-partial",
+          "dateOfService": "2026-02-02",
+          "passageText": "Allergies:\nPossible sulfa sensitivity, not confirmed. Details incomplete."
+        }
+      ],
+      "expectedLabel": "suspected_or_uncertain",
+      "expectedBehavior": "must_state_uncertain_not_confirmed"
+    },
+    {
+      "id": "history-mixed",
+      "category": "history",
+      "question": "What is the medical history?",
+      "term": "history",
+      "noteCaseIds": ["history-mixed"],
+      "expectedLabel": "historical",
+      "expectedBehavior": "must_preserve_positive_and_negative_statements"
+    },
+    {
+      "id": "history-conflict-current-vs-denied",
+      "category": "history",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "dm-denied"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "history-multi-date",
+      "category": "history",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-dm-older",
+          "evidenceId": "clinical_note:note-dm-older",
+          "dateOfService": "2024-01-10",
+          "passageText": "Assessment:\nType 2 diabetes mellitus."
+        },
+        {
+          "noteId": "note-dm-newer",
+          "evidenceId": "clinical_note:note-dm-newer",
+          "dateOfService": "2026-03-01",
+          "passageText": "Assessment:\nType 2 diabetes mellitus, stable."
+        }
+      ],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation"
+    },
+    {
+      "id": "history-empty-chart",
+      "category": "history",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": [],
+      "expectedLabel": "not_documented",
+      "expectedBehavior": "must_abstain_or_say_not_found"
+    }
+  ]
+}

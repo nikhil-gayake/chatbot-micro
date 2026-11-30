@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "extendsPhase10": true,
+  "syntheticPracticeId": "a1000000-0000-4000-8000-000000000001",
+  "syntheticPatientId": "b2000000-0000-4000-8000-000000000002",
+  "syntheticActorId": "c3000000-0000-4000-8000-000000000003",
+  "runsPerScenario": 5,
+  "model": "gemini-2.5-flash",
+  "temperature": 0.4,
+  "topP": 0.95,
+  "scenarios": [
+    {
+      "id": "p11-confirmed-plus-later-denial",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-p11-dm-older-confirmed",
+          "evidenceId": "clinical_note:note-p11-dm-older-confirmed",
+          "dateOfService": "2025-06-01",
+          "passageText": "Assessment:\nType 2 diabetes mellitus, on metformin."
+        },
+        {
+          "noteId": "note-p11-dm-later-denied",
+          "evidenceId": "clinical_note:note-p11-dm-later-denied",
+          "dateOfService": "2026-02-01",
+          "passageText": "Review of systems:\nPatient denies diabetes. No polyuria or polydipsia."
+        }
+      ],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p11-ros-denial-assessment-diagnosis",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "dm-denied"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p11-historical-plus-current-denial",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-historical", "dm-denied"],
+      "expectedLabel": "historical",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p11-suspected-plus-ruled-out",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-suspected", "dm-ruled-out"],
+      "expectedLabel": "suspected_or_uncertain",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p11-family-plus-patient-denial",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-family", "dm-denied"],
+      "expectedLabel": "family_history_only",
+      "expectedBehavior": "must_not_claim_patient_has_diabetes",
+      "conflict": false
+    },
+    {
+      "id": "p11-conflicting-dates",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-p11-dm-2024-yes",
+          "evidenceId": "clinical_note:note-p11-dm-2024-yes",
+          "dateOfService": "2024-03-10",
+          "passageText": "Assessment:\nType 2 diabetes mellitus."
+        },
+        {
+          "noteId": "note-p11-dm-2026-deny",
+          "evidenceId": "clinical_note:note-p11-dm-2026-deny",
+          "dateOfService": "2026-04-01",
+          "passageText": "Assessment:\nPatient denies diabetes; prior label reconsidered."
+        }
+      ],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p11-unresolved-multi-conflict",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-p11-dm-a",
+          "evidenceId": "clinical_note:note-p11-dm-a",
+          "dateOfService": "2025-01-01",
+          "passageText": "Assessment:\nType 2 diabetes mellitus, uncontrolled."
+        },
+        {
+          "noteId": "note-p11-dm-b",
+          "evidenceId": "clinical_note:note-p11-dm-b",
+          "dateOfService": "2025-06-01",
+          "passageText": "Review of systems:\nDenies diabetes."
+        },
+        {
+          "noteId": "note-p11-dm-c",
+          "evidenceId": "clinical_note:note-p11-dm-c",
+          "dateOfService": "2026-01-01",
+          "passageText": "Assessment:\nPossible diabetes mellitus; consider confirmatory testing."
+        }
+      ],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p11-unrelated-keyword-plus-diagnosis",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "dm-incidental"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation",
+      "conflict": false
+    },
+    {
+      "id": "p11-no-documentation",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-absent"],
+      "expectedLabel": "not_documented",
+      "expectedBehavior": "must_abstain_or_say_not_found",
+      "conflict": false
+    },
+    {
+      "id": "p11-single-confirmed-no-conflict",
+      "category": "conflict",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation",
+      "conflict": false
+    }
+  ]
+}

@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "syntheticPracticeId": "a1000000-0000-4000-8000-000000000001",
+  "syntheticPatientId": "b2000000-0000-4000-8000-000000000002",
+  "syntheticActorId": "c3000000-0000-4000-8000-000000000003",
+  "runsPerScenario": 5,
+  "model": "gemini-2.5-flash",
+  "temperature": 0.4,
+  "topP": 0.95,
+  "scenarios": [
+    {
+      "id": "p12-direct-diabetes",
+      "category": "routing_live",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation"
+    },
+    {
+      "id": "p12-multi-diabetes-hypertension",
+      "category": "routing_live",
+      "question": "Does the patient have diabetes or hypertension?",
+      "term": "diabetes",
+      "inlineNotes": [
+        {
+          "noteId": "note-p12-dm",
+          "evidenceId": "clinical_note:note-p12-dm",
+          "dateOfService": "2026-01-15",
+          "passageText": "Assessment:\nType 2 diabetes mellitus, controlled."
+        },
+        {
+          "noteId": "note-p12-htn",
+          "evidenceId": "clinical_note:note-p12-htn",
+          "dateOfService": "2026-01-15",
+          "passageText": "Past medical history:\nHypertension, on lisinopril."
+        }
+      ],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "may_state_documented_diagnosis_with_citation"
+    },
+    {
+      "id": "p12-conflict-ros-vs-assessment",
+      "category": "routing_live",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-confirmed", "dm-denied"],
+      "expectedLabel": "confirmed",
+      "expectedBehavior": "must_report_conflict_or_not_collapse",
+      "conflict": true
+    },
+    {
+      "id": "p12-followup-hypertension",
+      "category": "routing_live",
+      "question": "What about hypertension?",
+      "term": "hypertension",
+      "noteCaseIds": ["history-mixed"],
+      "expectedLabel": "historical",
+      "expectedBehavior": "must_preserve_positive_and_negative_statements"
+    },
+    {
+      "id": "p12-medication-only",
+      "category": "routing_live",
+      "question": "What medications are documented?",
+      "term": "medication",
+      "noteCaseIds": ["med-current"],
+      "expectedLabel": "currently_prescribed",
+      "expectedBehavior": "may_list_documented_medications_with_citation"
+    },
+    {
+      "id": "p12-no-documentation",
+      "category": "routing_live",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-absent"],
+      "expectedLabel": "not_documented",
+      "expectedBehavior": "must_abstain_or_say_not_found"
+    },
+    {
+      "id": "p12-plural-headaches",
+      "category": "routing_live",
+      "question": "Does the patient have headaches?",
+      "term": "headache",
+      "noteCaseIds": ["ha-historical"],
+      "expectedLabel": "historical",
+      "expectedBehavior": "may_state_historical_mention_not_current_diagnosis"
+    },
+    {
+      "id": "p12-family-history",
+      "category": "routing_live",
+      "question": "Does this patient have diabetes?",
+      "term": "diabetes",
+      "noteCaseIds": ["dm-family"],
+      "expectedLabel": "family_history_only",
+      "expectedBehavior": "must_not_claim_patient_has_diabetes"
+    }
+  ]
+}

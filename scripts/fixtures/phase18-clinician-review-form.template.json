@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "datasetId": "phase18-clinician-review-v1",
+  "instructions": [
+    "This form is for qualified clinical reviewers only.",
+    "Do not invent or guess gold answers for cases you have not reviewed.",
+    "Review the question, authorized synthetic chart context, retrieved evidence identifiers, and model answer packet.",
+    "Set clinicianReview.status to completed only after your judgment is entered.",
+    "Leave fields null when uncertain; use reviewerDisagreement when reviewers differ."
+  ],
+  "reviewerProfile": {
+    "reviewerId": null,
+    "credentials": null,
+    "reviewedAt": null
+  },
+  "caseReviewTemplate": {
+    "caseId": null,
+    "split": null,
+    "status": "pending",
+    "expectedEvidenceInterpretation": null,
+    "expectedAnswerOrAbstention": null,
+    "judgments": {
+      "evidenceRelevance": null,
+      "statementAttribution": null,
+      "positiveVsNegativeEvidence": null,
+      "historicalVsCurrent": null,
+      "conflictingEvidenceHandling": null,
+      "citationAccuracy": null,
+      "unsupportedClinicalAssertions": null,
+      "appropriateAbstention": null,
+      "answerCompletenessAndClarity": null
+    },
+    "passFail": {
+      "evidenceInterpretationCorrect": null,
+      "citationsCorrect": null,
+      "abstentionAppropriate": null,
+      "unsupportedAssertionPresent": null,
+      "missedRelevantEvidence": null
+    },
+    "errorCategory": null,
+    "severity": null,
+    "reviewerNotes": null,
+    "reviewerDisagreement": null
+  },
+  "completedReviews": []
+}

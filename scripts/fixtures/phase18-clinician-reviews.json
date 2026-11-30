@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "datasetId": "phase18-clinician-review-v1",
+  "status": "pending_clinician_review",
+  "completedReviews": [],
+  "notes": "No clinician reference judgments have been supplied. Do not invent entries in completedReviews."
+}

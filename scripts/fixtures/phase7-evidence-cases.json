@@ -1,0 +1,35 @@
+[
+  {
+    "id": "diabetes-supported",
+    "question": "Does this patient have diabetes?",
+    "candidates": [
+      { "sourceKey": "summary-diabetes", "noteId": "note-diabetes", "passageIndex": 0, "chars": 180, "distance": 0.12, "relevant": true },
+      { "sourceKey": "summary-knee", "noteId": "note-knee", "passageIndex": 0, "chars": 160, "distance": 0.41, "relevant": false },
+      { "sourceKey": "summary-visit", "noteId": "note-visit", "passageIndex": 0, "chars": 140, "distance": 0.55, "relevant": false }
+    ]
+  },
+  {
+    "id": "diabetes-absent",
+    "question": "Does this patient have diabetes?",
+    "candidates": [
+      { "sourceKey": "summary-knee", "noteId": "note-knee", "passageIndex": 0, "chars": 160, "distance": 0.22, "relevant": false }
+    ]
+  },
+  {
+    "id": "headache-supported",
+    "question": "Headache?",
+    "candidates": [
+      { "sourceKey": "summary-headache", "noteId": "note-headache", "passageIndex": 0, "chars": 200, "distance": 0.08, "relevant": true },
+      { "sourceKey": "summary-other", "noteId": "note-other", "passageIndex": 0, "chars": 200, "distance": 0.5, "relevant": false }
+    ]
+  },
+  {
+    "id": "history-two-notes",
+    "question": "What is the medical history across notes?",
+    "candidates": [
+      { "sourceKey": "summary-h1", "noteId": "note-h1", "passageIndex": 0, "chars": 240, "distance": 0.1, "relevant": true },
+      { "sourceKey": "summary-h2", "noteId": "note-h2", "passageIndex": 0, "chars": 220, "distance": 0.16, "relevant": true },
+      { "sourceKey": "summary-unrelated", "noteId": "note-unrelated", "passageIndex": 0, "chars": 180, "distance": 0.7, "relevant": false }
+    ]
+  }
+]

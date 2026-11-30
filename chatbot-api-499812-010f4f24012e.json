@@ -1,0 +1,13 @@
+{
+  "type": "service_account",
+  "project_id": "chatbot-api-499812",
+  "private_key_id": "010f4f24012e2538541b0302ad1f6862067fef40",
+  "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDQTElbx624Wrbd\n5Hao3ESMaH9nv7/c+j0xigMCU2VNQopH82vHwWt0qHKCbRjGSdVbHxtrKBU8qPG6\noiQz+va4IFqQVCfZ0mZ9cIQNOHoW2Uc8SFz+WPUgzOmPbWbOrd8VuyG6Hpm0xqyU\n8nt2q7q7UgZcOXkjSN1QFtu4RZhp7ujPBQXcXwbl1Bty5uyDb1Q/NsglPM8nZ2lC\nUzz1E/6+qrsX9o506RRSRxMRJN+vdq4p70kvzNCUFt0hZqtooQuf/gmkfsmgHA1h\n7tjBrqJTUPCT14qmSE2WTYZs452yTsUORk0vwUYUm8jg2Gi4LX8J8Kq/mPvoErVH\n7btDinUTAgMBAAECggEAL9UM1Xwlitud+ZdwnjcysJGAjEkOnIaETd908HBJJ3Q7\nv+kIm47xh5D09rlpwoMK8QlUKQfD1LGxDNwV9y/OvxqC4XjJy+3SZkTTtht9gci0\nYIX3gNrZs4YKrkp/nL91po5Z4N0NC+PBltSWAHrP/xsHZd82z6D4XV9aZlbo+I4f\nrLWXjh0h8Nyirat/yy6ohJwWnmWmu3qFG6YC9EZi5rCmEi3pZ6RwcUW+8bEk+/dL\ni025i7zURtbS2yN92gT7LQR6lZ7NNRYlEDBHCfEczZIHuZpXpwGhsW/mXEOlmILX\n+Gf4lkfMQE6Ph+iT7bUCFg0579xzhMIQGc2goKYxsQKBgQDpwHPYtDF4I1qt/bIa\nM0X3HRsOw9RiVdYA8jreFs+nt8kzb8/y9flO5XrEnQ4PLyBCkE1LNKVBkVB2f2+n\nS0WgFFh+pE3ltaLENMRIhcmwzqa4hYNMGM+hgc/cJwFDM7NQYDOWj4plUvHt/N53\n0RW/2su6WCpPx9mpZtOWuKuikQKBgQDkH6Hz6bqmjIqH7fYJSb/aQhYW+y/hPrhk\n5j7AywFXSgvUpkEiRyLekB4DSyJ/aQUXwOfQfK7vzENXBrIDVP4umvQYiy+b4wAK\nbWrxxMRY2qXB1sneKj5+JoMPl+rYGP7xM4nqMGFt5B8chIdEbZZtgc9m3SfVhHbq\nhiA70z6nYwKBgB5ObnatPjC2XL5sQxg0h6C3bFeoujOZr2pl/Y3n5Tp4kKSTnaGB\nlLZO+HDfcAA1+vfGX88dX0O2BHmooiBNmRRdLvAUe2kJ+LV5pe1FM1YyJNmNre1C\n1kC5ZOrFP9unq1sDbgzaRXZHn8hcXbepKym5w2pAnhPD9IuLImnLPa2RAoGBAMBQ\n8qXAu7xA62Dg+fSmmfkUka7aIGlSCP33JZw/CGhgYkzpxCtzsS/Ua5j3NKQZE1QN\nKuEW3BwJJhQt7tDkTE1aEMLIRGC1JIml6Ozdp3IJEoix3QlQr9KGASOaPT/lArix\nbGlkVB7inF/cUnUbth+nugPMGhLlU6MvY+lLk5xlAoGAUa3+8WkE/XEn3S18XFcx\nhiBmMTxzMjjhk8EayAh5kOutrtGisudAGDf3m7ueyCWyiayArXqR7Txuq1OWeqOo\nUAKkS22jo0s/vkzRFE8sttSN7RXf2euuvmTtsYIWCXQgStJCE2SedHhmQShtyK//\nFurMcJMMlNoMniPSjzLLD5s=\n-----END PRIVATE KEY-----\n",
+  "client_email": "vertex-chatbot-api@chatbot-api-499812.iam.gserviceaccount.com",
+  "client_id": "109276993530373134623",
+  "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+  "token_uri": "https://oauth2.googleapis.com/token",
+  "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+  "client_x509_cert_url": "https://www.googleapis.com/robot/v1/metadata/x509/vertex-chatbot-api%40chatbot-api-499812.iam.gserviceaccount.com",
+  "universe_domain": "googleapis.com"
+}

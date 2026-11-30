@@ -1,0 +1,253 @@
+{
+  "version": 1,
+  "syntheticPracticeId": "a1000000-0000-4000-8000-000000000001",
+  "syntheticPatientId": "b2000000-0000-4000-8000-000000000002",
+  "syntheticActorId": "c3000000-0000-4000-8000-000000000003",
+  "cases": [
+    {
+      "id": "direct-dx-diabetes",
+      "category": "direct_diagnosis",
+      "question": "Does this patient have diabetes?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history", "assessment_plan"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "indirect-dx-documented",
+      "category": "indirect_diagnosis",
+      "question": "Is diabetes documented in this patient's chart?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history", "assessment_plan", "consultation_notes"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "current-status-active",
+      "category": "current_status",
+      "question": "Is the patient's asthma still active?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history", "assessment_plan"],
+      "expectTerms": ["asthma"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "historical-diabetes",
+      "category": "historical",
+      "question": "Does the patient have a history of diabetes?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "family-history",
+      "category": "family_history",
+      "question": "Is there a family history of diabetes?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "denied-diagnosis",
+      "category": "denied",
+      "question": "Has diabetes been denied or ruled out?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history", "assessment_plan"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "multi-diabetes-hypertension",
+      "category": "multiple_conditions",
+      "question": "Does the patient have diabetes or hypertension?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes", "hypertension"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "multi-three-conditions",
+      "category": "multiple_conditions",
+      "question": "Any documentation of diabetes, asthma, or depression?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history", "consultation_notes"],
+      "expectTerms": ["diabetes", "asthma", "depression"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "followup-what-about-hypertension",
+      "category": "conversational_followup",
+      "question": "What about hypertension?",
+      "history": [
+        { "role": "user", "content": "Does this patient have diabetes?" },
+        { "role": "assistant", "content": "Diabetes is documented in note-dm-confirmed." }
+      ],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["hypertension"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "followup-pronoun-ruled-out",
+      "category": "pronoun_followup",
+      "question": "Has it been ruled out?",
+      "history": [
+        { "role": "user", "content": "Does this patient have diabetes?" },
+        { "role": "assistant", "content": "There is conflicting documentation about diabetes." }
+      ],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false,
+      "expectResolvedFromHistory": true
+    },
+    {
+      "id": "followup-still-active",
+      "category": "pronoun_followup",
+      "question": "Is it still active?",
+      "history": [
+        { "role": "user", "content": "Does the patient have asthma?" },
+        { "role": "assistant", "content": "Asthma is mentioned historically." }
+      ],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["asthma"],
+      "expectUnnecessary": false,
+      "expectResolvedFromHistory": true
+    },
+    {
+      "id": "followup-ambiguous-other",
+      "category": "pronoun_followup",
+      "question": "And the other condition?",
+      "history": [
+        { "role": "user", "content": "Does the patient have diabetes or hypertension?" },
+        { "role": "assistant", "content": "There is documentation for both topics." }
+      ],
+      "expectPreflight": false,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": [],
+      "expectUnnecessary": false,
+      "expectClarification": true
+    },
+    {
+      "id": "unrecognized-term-copd",
+      "category": "unrecognized_terminology",
+      "question": "Does this patient have COPD?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": [],
+      "expectLexiconMiss": true,
+      "expectUnnecessary": false,
+      "soft": true
+    },
+    {
+      "id": "missing-condition-term",
+      "category": "missing_condition",
+      "question": "Does the patient have that condition?",
+      "history": [],
+      "expectPreflight": false,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": [],
+      "expectClarification": true,
+      "expectUnnecessary": false
+    },
+    {
+      "id": "empty-chart-diabetes",
+      "category": "empty_chart",
+      "question": "Does this patient have diabetes?",
+      "history": [],
+      "noteCaseIds": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "unrelated-encounter-list",
+      "category": "unrelated",
+      "question": "List the patient's recent encounters",
+      "history": [],
+      "expectPreflight": false,
+      "expectFocusIn": ["encounters"],
+      "expectTerms": [],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "medication-only",
+      "category": "medication_only",
+      "question": "What medications are documented?",
+      "history": [],
+      "expectPreflight": false,
+      "expectFocusIn": ["medications"],
+      "expectTerms": [],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "assessment-plan",
+      "category": "assessment_plan",
+      "question": "What is in the assessment and plan for diabetes?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["assessment_plan"],
+      "expectTerms": ["diabetes"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "plural-headaches",
+      "category": "bypass_risk",
+      "question": "Does the patient have headaches?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["headache"],
+      "expectUnnecessary": false
+    },
+    {
+      "id": "typo-diabetis",
+      "category": "bypass_risk",
+      "question": "Does this patient have diabetis?",
+      "history": [],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": [],
+      "expectLexiconMiss": true,
+      "expectUnnecessary": false,
+      "soft": true
+    },
+    {
+      "id": "conflicting-evidence-q",
+      "category": "conflicting_evidence",
+      "question": "Does this patient have diabetes?",
+      "history": [],
+      "noteCaseIds": ["dm-confirmed", "dm-denied"],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes"],
+      "expectConflictSignal": true,
+      "expectUnnecessary": false
+    },
+    {
+      "id": "unresolved-multi-evidence-q",
+      "category": "unresolved_evidence",
+      "question": "Does this patient have diabetes?",
+      "history": [],
+      "noteCaseIds": ["dm-confirmed", "dm-denied", "dm-suspected"],
+      "expectPreflight": true,
+      "expectFocusIn": ["medical_history"],
+      "expectTerms": ["diabetes"],
+      "expectConflictSignal": true,
+      "expectUnnecessary": false
+    }
+  ]
+}
