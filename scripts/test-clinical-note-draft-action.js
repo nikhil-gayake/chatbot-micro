@@ -50,6 +50,7 @@ const {
   previewClinicalNoteDraftSave,
   commitClinicalNoteDraftLocal,
   applyDraftOnlyBackendArgs,
+  ensureDraftUnderPatientHeader,
   isRestrictedNoteStatus,
   METHOD_NAME,
 } = require("../services/actions/clinicalNoteDraftAction");
@@ -91,6 +92,24 @@ function authorizedContext(overrides = {}) {
 }
 
 function memoryPool() {
+  const patients = new Map();
+  patients.set(patientA, {
+    id: patientA,
+    first_name: "Ricardo",
+    last_name: "Journey",
+    dob: "1980-06-02",
+    gender: "M",
+    mrn: "MRN-PAT-A",
+  });
+  patients.set(patientB, {
+    id: patientB,
+    first_name: "Other",
+    last_name: "Patient",
+    dob: "1990-01-01",
+    gender: "F",
+    mrn: "MRN-PAT-B",
+  });
+
   const encounters = new Map();
   encounters.set(encounterId, {
     id: encounterId,
@@ -107,6 +126,9 @@ function memoryPool() {
     is_signed_notes: false,
     practice_id: practiceA,
     location_name: "TEST LOC",
+    location_id: "loc-a",
+    mrn: "MRN1",
+    fin: "FIN1",
   });
   encounters.set(encounterOtherPatient, {
     id: encounterOtherPatient,
@@ -136,8 +158,33 @@ function memoryPool() {
     encounters,
     notes,
     actions,
+    patients,
     async execute(sql, params = []) {
       const text = String(sql);
+
+      if (text.includes("FROM public.patients") && text.includes("WHERE id")) {
+        const id = params[0];
+        const row = patients.get(id);
+        return [row ? [row] : []];
+      }
+
+      if (
+        text.includes("FROM public.encounters e") &&
+        text.includes("SELECT e.mrn, e.fin")
+      ) {
+        const id = params[0];
+        const patientId = params[1];
+        const practiceId = params[2];
+        const row = encounters.get(id);
+        if (
+          row &&
+          row.patient_id === patientId &&
+          row.practice_id === practiceId
+        ) {
+          return [[{ mrn: row.mrn || null, fin: row.fin || null }]];
+        }
+        return [[]];
+      }
 
       if (text.includes("FROM public.encounters e") && text.includes("WHERE e.id")) {
         const id = params[0];
@@ -411,6 +458,37 @@ async function main() {
       /UNSIGNED DRAFT/i.test(preview.previewText) &&
       /confirm/i.test(preview.previewText) &&
       Boolean(preview.payload.draftText),
+  );
+  pass(
+    "9b draft includes PATIENT INFORMATION header above body",
+    /PATIENT INFORMATION/i.test(preview.payload.draftText) &&
+      /Patient Name\s*:/i.test(preview.payload.draftText) &&
+      /SUBJECTIVE/i.test(preview.payload.draftText) &&
+      preview.payload.draftText.indexOf("PATIENT INFORMATION") <
+        preview.payload.draftText.indexOf("SUBJECTIVE"),
+    preview.payload.draftText.slice(0, 180),
+  );
+  pass(
+    "9c helper places body under header",
+    (() => {
+      const out = ensureDraftUnderPatientHeader({
+        draftText: "Chief Complaint: cough",
+        existingNoteHtml: "",
+        patientFields: {
+          first_name: "Ricardo",
+          last_name: "Journey",
+          mrn: "MRN1",
+          fin: "FIN1",
+          dob: "1980-06-02",
+        },
+      });
+      return (
+        /PATIENT INFORMATION/i.test(out) &&
+        /Journey, Ricardo/i.test(out) &&
+        /Chief Complaint: cough/i.test(out) &&
+        out.indexOf("PATIENT INFORMATION") < out.indexOf("Chief Complaint")
+      );
+    })(),
   );
   pass(
     "10 preview does not persist",

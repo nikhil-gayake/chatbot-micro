@@ -16,6 +16,10 @@ const {
 } = require("../clinicalNoteSourceService");
 const { runChatEngine } = require("../aiChatEngine");
 const { logInfo } = require("../../utils/safeLog");
+const { formatDateForDisplay } = require("../../utils/patientUtils");
+const {
+  readAuthorizedPatientDemographics,
+} = require("../../utils/patientFetch");
 
 const METHOD_NAME = "save_encounter_clinical_note_draft";
 
@@ -26,6 +30,12 @@ const RESTRICTED_NOTE_STATUSES = new Set([
   "completed",
 ]);
 
+/** Same separator block LandingNoteEditor / NoteEditor use */
+const PATIENT_INFO_SEPARATOR =
+  "============================================================";
+
+const PATIENT_HEADER_DETECT_RE = /PATIENT\s+INFORMATION/i;
+
 function requireWritablePatientContext(clinicalContext) {
   if (!clinicalContext?.actorId) {
     throw new AuthorizationError(401, "Unauthorized");
@@ -33,6 +43,192 @@ function requireWritablePatientContext(clinicalContext) {
   if (!hasAuthorizedPatientScope(clinicalContext)) {
     throw new AuthorizationError(403, "Access denied");
   }
+}
+
+function escapeHtmlText(value = "") {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatDobMmDdYyyy(dob) {
+  const ymd = formatDateForDisplay(dob);
+  const m = String(ymd || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return ymd || "";
+  return `${m[2]}/${m[3]}/${m[1]}`;
+}
+
+function formatPatientDisplayName(patient = {}) {
+  if (patient.name) return String(patient.name).trim();
+  if (patient.patient_name) return String(patient.patient_name).trim();
+  if (patient.patientName) return String(patient.patientName).trim();
+  const first = String(patient.first_name || patient.firstName || "").trim();
+  const last = String(patient.last_name || patient.lastName || "").trim();
+  if (last && first) return `${last}, ${first}`;
+  return last || first || "Unknown";
+}
+
+/**
+ * Build the default PATIENT INFORMATION block (matches LandingNoteEditor.buildPatientHeader).
+ */
+function buildPatientHeaderHtml(fields = {}) {
+  const patientName = escapeHtmlText(formatPatientDisplayName(fields));
+  const mrn = escapeHtmlText(fields.mrn || fields.MRN || "");
+  const fin = escapeHtmlText(fields.fin || fields.FIN || "");
+  const dob = escapeHtmlText(
+    fields.dobDisplay || formatDobMmDdYyyy(fields.dob || fields.converted_dob),
+  );
+
+  return [
+    `<p>${PATIENT_INFO_SEPARATOR}</p>`,
+    `<p>PATIENT INFORMATION</p>`,
+    `<p>${PATIENT_INFO_SEPARATOR}</p>`,
+    `<p>Patient Name : ${patientName}</p>`,
+    `<p>MRN : ${mrn}</p>`,
+    `<p>FIN : ${fin}</p>`,
+    `<p>DOB : ${dob}</p>`,
+    `<p>${PATIENT_INFO_SEPARATOR}</p>`,
+    `<p>&nbsp;</p>`,
+    `<p><br></p>`,
+  ].join("");
+}
+
+function looksLikeHtml(text = "") {
+  return /<\/?[a-z][\s\S]*>/i.test(String(text || ""));
+}
+
+/** Convert plain LLM draft lines into Quill-friendly HTML paragraphs. */
+function plainTextToNoteHtml(text = "") {
+  const raw = String(text || "").replace(/\r\n/g, "\n").trim();
+  if (!raw) return "";
+  if (looksLikeHtml(raw)) return raw;
+
+  return raw
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => `<p>${escapeHtmlText(line)}</p>`)
+    .join("");
+}
+
+/**
+ * Strip a PATIENT INFORMATION header block from draft text/HTML so we don't duplicate it.
+ */
+function stripPatientHeader(content = "") {
+  const text = String(content || "");
+  if (!text || !PATIENT_HEADER_DETECT_RE.test(text)) return text;
+
+  // HTML path: remove separator + PATIENT INFORMATION + fields through closing separator
+  const htmlBlockRe =
+    /(?:<p>\s*)?=+\s*(?:<\/p>\s*)?(?:<p>\s*)?PATIENT\s+INFORMATION(?:\s*<\/p>)?(?:<p>\s*)?=+\s*(?:<\/p>)?[\s\S]*?(?:<p>\s*)?=+\s*(?:<\/p>)?/i;
+  let cleaned = text.replace(htmlBlockRe, "");
+
+  // Plain-text path
+  const plainBlockRe =
+    /=+\s*\n?\s*PATIENT\s+INFORMATION\s*\n?\s*=+[\s\S]*?=+(?:\s*\n)?/i;
+  cleaned = cleaned.replace(plainBlockRe, "");
+
+  return cleaned.replace(/^(?:\s|<p><br\s*\/?><\/p>|<p>&nbsp;<\/p>)+/i, "").trim();
+}
+
+/**
+ * Extract the existing PATIENT INFORMATION HTML block (including trailing blank paragraphs).
+ */
+function extractPatientHeaderHtml(existing = "") {
+  const text = String(existing || "");
+  if (!text || !PATIENT_HEADER_DETECT_RE.test(text)) return "";
+
+  const htmlBlockRe =
+    /((?:<p>\s*)?=+\s*(?:<\/p>\s*)?(?:<p>\s*)?PATIENT\s+INFORMATION(?:\s*<\/p>)?(?:<p>\s*)?=+\s*(?:<\/p>)?[\s\S]*?(?:<p>\s*)?=+\s*(?:<\/p>)?(?:\s*<p>(?:&nbsp;|<br\s*\/?>)?<\/p>)*)/i;
+  const m = text.match(htmlBlockRe);
+  if (m?.[1]) return m[1].trim();
+
+  // Plain → wrap into HTML header fields best-effort
+  const plainBlockRe =
+    /(=+\s*\n?\s*PATIENT\s+INFORMATION\s*\n?\s*=+[\s\S]*?=+)/i;
+  const pm = text.match(plainBlockRe);
+  if (!pm?.[1]) return "";
+  return plainTextToNoteHtml(pm[1]) + `<p>&nbsp;</p><p><br></p>`;
+}
+
+/**
+ * Resolve demographics for the header (patient row + encounter MRN/FIN).
+ */
+async function resolvePatientHeaderFields(
+  pool,
+  clinicalContext,
+  encounter = {},
+  existing = null,
+) {
+  let patient = null;
+  try {
+    patient = await readAuthorizedPatientDemographics(pool, clinicalContext, {
+      recheckOwnership: false,
+    });
+  } catch {
+    patient = null;
+  }
+
+  // Encounter FIN/MRN — prefer dedicated query; fall back to known fields
+  let encounterMrn = existing?.mrn || encounter?.mrn || "";
+  let encounterFin = encounter?.fin || "";
+  if (pool?.execute && clinicalContext?.patientId && encounter?.id) {
+    try {
+      const [rows] = await pool.execute(
+        `
+          SELECT e.mrn, e.fin
+          FROM public.encounters e
+          INNER JOIN public.locations l ON l.id = e.location_id
+          WHERE e.id = ?
+            AND e.patient_id = ?
+            AND l.practice_id = ?
+          LIMIT 1
+        `,
+        [
+          encounter.id,
+          clinicalContext.patientId,
+          clinicalContext.practiceId,
+        ],
+      );
+      if (rows?.[0]) {
+        encounterMrn = rows[0].mrn || encounterMrn;
+        encounterFin = rows[0].fin || encounterFin;
+      }
+    } catch {
+      // memory pools / offline tests may not stub this query
+    }
+  }
+
+  return {
+    first_name: patient?.first_name || "",
+    last_name: patient?.last_name || "",
+    dob: patient?.dob || "",
+    mrn: encounterMrn || patient?.mrn || "",
+    fin: encounterFin || "",
+  };
+}
+
+/**
+ * Ensure chatbot draft content is saved UNDER the default patient header
+ * (same shape NoteEditor / LandingNoteEditor expect).
+ */
+function ensureDraftUnderPatientHeader({
+  draftText,
+  existingNoteHtml = "",
+  patientFields = {},
+} = {}) {
+  const bodyHtml = plainTextToNoteHtml(stripPatientHeader(draftText));
+  if (!bodyHtml) {
+    // Still persist a header-only shell when facts somehow empty after strip
+    const existingHeader = extractPatientHeaderHtml(existingNoteHtml);
+    return existingHeader || buildPatientHeaderHtml(patientFields);
+  }
+
+  const existingHeader = extractPatientHeaderHtml(existingNoteHtml);
+  const header = existingHeader || buildPatientHeaderHtml(patientFields);
+  return `${header}${bodyHtml}`;
 }
 
 /**
@@ -323,7 +519,8 @@ STRICT RULES:
 3. Organize into appropriate clinical sections for the note type.
 4. On UPDATE: add/merge the new facts into relevant sections; do not remove unrelated existing content.
 5. On CREATE: build the note only from user-supplied facts.
-6. Return ONLY the note text (no preamble, no markdown fences, no "here is the note").
+6. Do NOT include a PATIENT INFORMATION header, MRN/FIN/DOB block, or separator lines of equals signs — the system prepends that header.
+7. Return ONLY the clinical note body (no preamble, no markdown fences, no "here is the note").
 `.trim();
 
   const draft = String((await runChatEngine(prompt)) || "").trim();
@@ -359,11 +556,28 @@ async function previewClinicalNoteDraftSave(pool, clinicalContext, args = {}) {
   if (!draftText) {
     draftText = await generateClinicalNoteDraftText({
       clinicalFacts,
-      existingNoteText: existing?.rawTranscript || "",
+      // Prefer HTML so the model can see the existing patient header when updating
+      existingNoteText:
+        existing?.rawTranscriptHtml || existing?.rawTranscript || "",
       noteType,
       operation,
     });
   }
+
+  // Always place clinical body under the default PATIENT INFORMATION header
+  // (matches LandingNoteEditor / NoteEditor default content).
+  const patientFields = await resolvePatientHeaderFields(
+    pool,
+    clinicalContext,
+    encounter,
+    existing,
+  );
+  draftText = ensureDraftUnderPatientHeader({
+    draftText,
+    existingNoteHtml:
+      existing?.rawTranscriptHtml || existing?.rawTranscript || "",
+    patientFields,
+  });
 
   const dos = formatDosForNotesApi(
     existing?.dos || encounter.date_of_service || args.dos,
@@ -431,6 +645,59 @@ async function previewClinicalNoteDraftSave(pool, clinicalContext, args = {}) {
 }
 
 /**
+ * If draftText is missing the PATIENT INFORMATION header, prepend it
+ * (covers execute paths that skip preview generation).
+ */
+async function attachPatientHeaderToDraftArgs(pool, clinicalContext, args = {}) {
+  let draftText = String(args.draftText || "").trim();
+  if (!draftText) return args;
+
+  // Preview already finalized with header
+  if (
+    PATIENT_HEADER_DETECT_RE.test(draftText) &&
+    /Patient\s+Name\s*:/i.test(draftText)
+  ) {
+    args.draftText = draftText;
+    return args;
+  }
+
+  let existing = null;
+  let encounter = { id: args.encounterId };
+  try {
+    existing = await getMainClinicalNoteForEncounter(
+      pool,
+      clinicalContext,
+      args.encounterId,
+    );
+  } catch {
+    existing = null;
+  }
+  try {
+    encounter = await loadAuthorizedEncounter(
+      pool,
+      clinicalContext,
+      args.encounterId,
+    );
+  } catch {
+    encounter = { id: args.encounterId };
+  }
+
+  const patientFields = await resolvePatientHeaderFields(
+    pool,
+    clinicalContext,
+    encounter,
+    existing,
+  );
+  args.draftText = ensureDraftUnderPatientHeader({
+    draftText,
+    existingNoteHtml:
+      existing?.rawTranscriptHtml || existing?.rawTranscript || "",
+    patientFields,
+  });
+  return args;
+}
+
+/**
  * Mutate args in-place into a safe POST /notes body (draft only).
  * Called from beforeBackendExecute — same object reference as execute payload.
  */
@@ -476,6 +743,7 @@ async function commitClinicalNoteDraftLocal(pool, clinicalContext, args = {}) {
     args.encounterId,
   );
 
+  await attachPatientHeaderToDraftArgs(pool, clinicalContext, args);
   applyDraftOnlyBackendArgs(args);
   const operation = existing?.noteId ? "update" : "create";
   const noteId = existing?.noteId || `note-${encounter.id}`;
@@ -535,5 +803,9 @@ module.exports = {
   generateClinicalNoteDraftText,
   previewClinicalNoteDraftSave,
   applyDraftOnlyBackendArgs,
+  attachPatientHeaderToDraftArgs,
+  buildPatientHeaderHtml,
+  ensureDraftUnderPatientHeader,
+  stripPatientHeader,
   commitClinicalNoteDraftLocal,
 };

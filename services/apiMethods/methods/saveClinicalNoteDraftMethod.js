@@ -15,6 +15,7 @@ const {
   assertEncounterEligibleForDraftWrite,
   previewClinicalNoteDraftSave,
   applyDraftOnlyBackendArgs,
+  attachPatientHeaderToDraftArgs,
   commitClinicalNoteDraftLocal,
 } = require("../../actions/clinicalNoteDraftAction");
 
@@ -164,6 +165,8 @@ function ensureSaveClinicalNoteDraftMethod() {
         clinicalContext,
         args.encounterId,
       );
+      // Guarantee PATIENT INFORMATION header sits above clinical body
+      await attachPatientHeaderToDraftArgs(pool, clinicalContext, args);
       applyDraftOnlyBackendArgs(args);
       // Ensure commit still uses the same draft (already in args.draftText)
       if (!args.raw_transcript) {
