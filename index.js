@@ -30,6 +30,7 @@ const defaultOrigins = [
   "http://127.0.0.1:3000",
   "https://tiamdplus.databin.in",
   "https://stg.tiamdplus.databin.in",
+  "https://stg-my.tiamd.com"
 ];
 
 const envOrigins = String(process.env.CORS_ORIGINS || "")
