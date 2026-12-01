@@ -807,6 +807,28 @@ function classifyIntentDeterministic(prompt) {
     // keep classifying if seen/unseen detector unavailable
   }
 
+  // Create/generate/save clinical note draft — BEFORE patient-lookup /
+  // encounter-list keywords so pasted "Patient Name:" / "visit history"
+  // inside clinical content cannot steal the create-note workflow.
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+      detectNoteType,
+      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(text)) {
+      return createIntentResult({
+        intent: INTENTS.WORKFLOW_ACTION,
+        source: "rules",
+        methodName: SAVE_NOTE_DRAFT_METHOD,
+        methodPayload: { noteType: detectNoteType(text) },
+        nextAction: "route_method",
+      });
+    }
+  } catch {
+    // keep classifying if note-draft detector unavailable
+  }
+
   // Workflow / write-intent first — never confuse with note drafting
   if (includesAny(lower, WORKFLOW_ACTION_KEYWORDS)) {
     return createIntentResult({

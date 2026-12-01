@@ -1,17 +1,22 @@
 // =====================================================
 // NOTE HANDLER
 // =====================================================
-// Handles all clinical note generation requests.
+// Retrieval of stored clinical notes (grounded) OR generation of drafts.
+// "Provide / give / show me … note" → retrieve only, never invent.
 
 const { runChatEngine } = require("../services/aiChatEngine");
 const notePrompts = require("../prompts/notePrompts");
+const {
+  detectNoteRetrievalRequest,
+  retrieveClinicalNotesForPrompt,
+} = require("../services/clinicalNoteRetrieval");
 
 // =====================================================
-// DETECT NOTE TYPE
+// DETECT NOTE TYPE (generation path only)
 // =====================================================
 
 function detectNoteType(prompt) {
-  const lower = prompt.toLowerCase();
+  const lower = String(prompt || "").toLowerCase();
 
   if (
     lower.includes("h&p") ||
@@ -32,23 +37,50 @@ function detectNoteType(prompt) {
   if (lower.includes("progress note"))
     return "progress";
 
-  return "clinical"; // default
+  return "clinical";
 }
 
-// =====================================================
-// HANDLE NOTE
-// =====================================================
+/**
+ * @param {{
+ *   patientData: object,
+ *   history?: array,
+ *   prompt: string,
+ *   clinicalContext?: object,
+ *   pool?: object,
+ * }} args
+ */
+async function handleNote({
+  patientData,
+  history,
+  prompt,
+  clinicalContext = null,
+  pool = null,
+}) {
+  // Grounded retrieval — do not invent clinical content
+  if (
+    pool &&
+    clinicalContext?.patientId &&
+    clinicalContext?.practiceId &&
+    detectNoteRetrievalRequest(prompt)
+  ) {
+    const result = await retrieveClinicalNotesForPrompt({
+      pool,
+      clinicalContext,
+      prompt,
+      includeDraft: true,
+    });
+    return result.message;
+  }
 
-async function handleNote({ patientData, history, prompt }) {
   const type = detectNoteType(prompt);
 
   const builders = {
-    soap:      notePrompts.buildSOAPPrompt,
-    progress:  notePrompts.buildProgressPrompt,
-    consult:   notePrompts.buildConsultPrompt,
-    hp:        notePrompts.buildHAndPPrompt,
+    soap: notePrompts.buildSOAPPrompt,
+    progress: notePrompts.buildProgressPrompt,
+    consult: notePrompts.buildConsultPrompt,
+    hp: notePrompts.buildHAndPPrompt,
     discharge: notePrompts.buildDischargeSummaryPrompt,
-    clinical:  notePrompts.buildClinicalNotePrompt,
+    clinical: notePrompts.buildClinicalNotePrompt,
   };
 
   const builder = builders[type] || notePrompts.buildClinicalNotePrompt;
@@ -57,4 +89,8 @@ async function handleNote({ patientData, history, prompt }) {
   return runChatEngine(fullPrompt);
 }
 
-module.exports = { handleNote };
+module.exports = {
+  handleNote,
+  detectNoteType,
+  detectNoteRetrievalRequest,
+};

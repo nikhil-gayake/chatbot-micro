@@ -35,6 +35,7 @@ const FOCUS_TOOL_HINTS = Object.freeze({
     "get_recent_progress_notes",
   ],
   [CLINICAL_FOCUSES.CONSULTATION_NOTES]: [
+    "get_clinical_note",
     "search_clinical_notes_keyword",
     "get_latest_progress_note",
     "get_recent_progress_notes",
@@ -197,7 +198,7 @@ function sourceGuidanceForFocus(focus) {
     case CLINICAL_FOCUSES.HPI:
       return "Answer HPI only from retrieved progress-note transcripts/summaries. Do not invent HPI.";
     case CLINICAL_FOCUSES.CONSULTATION_NOTES:
-      return "Use progress notes / transcription content. Distinguish original transcript from generated summary.";
+      return "Retrieve the stored clinical note via get_clinical_note (supports IMC / consult / SOAP / progress types). Distinguish originalTranscript from generatedSummary. Never invent ROS or exam findings.";
     case CLINICAL_FOCUSES.ASSESSMENT_PLAN:
       return "Extract Assessment/Plan only from retrieved note text. If absent, say it is not available.";
     case CLINICAL_FOCUSES.MEDICATIONS:
@@ -257,7 +258,7 @@ function understandClinicalQuestion(query, options = {}) {
     push(CLINICAL_FOCUSES.MEDICATIONS);
   }
   if (
-    /\bconsultation note|consult note|clinical note|soap note|raw transcript|summarized note|transcription|progress note\b/.test(
+    /\bconsultation note|consult note|clinical note|soap note|raw transcript|summarized note|transcription|progress note|\bimc\b.{0,40}\bnote\b/.test(
       q,
     )
   ) {

@@ -75,7 +75,10 @@ function ensureSaveClinicalNoteDraftMethod() {
       properties: {
         encounterId: {
           type: "uuid",
-          ask: "Which encounter should receive this draft note? Send the Encounter ID (UUID) or a unique visit date (YYYY-MM-DD).",
+          ask:
+            "An encounter must be selected for this patient before I can create the note. " +
+            "Select an encounter, or send the Encounter ID (UUID) or a unique visit date (YYYY-MM-DD). " +
+            "I will not guess the encounter.",
         },
         draftText: {
           type: "string",

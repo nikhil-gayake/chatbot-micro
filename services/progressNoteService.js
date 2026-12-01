@@ -59,21 +59,35 @@ function isEmptyNoteContent(row) {
 }
 
 /**
- * Build WHERE clause fragments for progress-note eligibility.
- * Draft excluded by default. Sticky excluded. Optional signed-only.
+ * Build WHERE clause fragments for clinical-note eligibility.
+ * Default note type remains progress_note (BM25 / legacy tools).
+ * Pass noteTypes (string[]) or anyNoteType:true to include other categories
+ * (e.g. imc_consult_note, consultation_note, soap).
+ * Draft excluded by default. Sticky excluded. Optional signed-only / encounter / FIN.
  */
 function buildProgressNoteFilters({
   includeDraft = false,
   signedOnly = false,
   statuses = null,
+  noteTypes = null,
+  anyNoteType = false,
+  encounterId = null,
+  fin = null,
 } = {}) {
   const filters = [
-    `cn.note_type = 'progress_note'`,
     `(cn.source IS NULL OR cn.source <> 'sticky_note')`,
     `COALESCE(e.is_delete, false) = false`,
     `e.patient_id = ?`,
     `l.practice_id = ?`,
   ];
+
+  if (anyNoteType) {
+    // no note_type constraint — all non-sticky clinical notes
+  } else if (Array.isArray(noteTypes) && noteTypes.length) {
+    filters.push(`cn.note_type = ANY(?::text[])`);
+  } else {
+    filters.push(`cn.note_type = 'progress_note'`);
+  }
 
   if (Array.isArray(statuses) && statuses.length) {
     filters.push(
@@ -87,6 +101,14 @@ function buildProgressNoteFilters({
     filters.push(`COALESCE(e.is_signed_notes, false) = true`);
   }
 
+  if (encounterId) {
+    filters.push(`cn.encounter_id = ?`);
+  }
+
+  if (fin != null && String(fin).trim() !== "") {
+    filters.push(`LOWER(TRIM(COALESCE(e.fin, ''))) = LOWER(TRIM(?))`);
+  }
+
   return filters;
 }
 
@@ -97,12 +119,20 @@ function buildProgressNoteQuery({
   includeDraft = false,
   signedOnly = false,
   statuses = null,
+  noteTypes = null,
+  anyNoteType = false,
+  encounterId = null,
+  fin = null,
   limit = DEFAULT_LIST_LIMIT,
 } = {}) {
   const filters = buildProgressNoteFilters({
     includeDraft,
     signedOnly,
     statuses,
+    noteTypes,
+    anyNoteType,
+    encounterId,
+    fin,
   });
 
   const sql = `
@@ -117,6 +147,8 @@ function buildProgressNoteQuery({
       cn.updated_at,
       cn.created_at,
       e.patient_id,
+      e.fin              AS encounter_fin,
+      e.mrn              AS encounter_mrn,
       e.date_of_service  AS encounter_dos,
       e.is_signed_notes,
       l.practice_id,
@@ -165,15 +197,31 @@ function buildQueryParams(clinicalContext, options = {}) {
     includeDraft = false,
     signedOnly = false,
     statuses = null,
+    noteTypes = null,
+    anyNoteType = false,
+    encounterId = null,
+    fin = null,
     limit = DEFAULT_LIST_LIMIT,
   } = options;
 
   const params = [clinicalContext.patientId, clinicalContext.practiceId];
 
+  if (!anyNoteType && Array.isArray(noteTypes) && noteTypes.length) {
+    params.push(noteTypes);
+  }
+
   if (Array.isArray(statuses) && statuses.length) {
     params.push(statuses);
   } else if (!includeDraft) {
     params.push(ELIGIBLE_STATUSES);
+  }
+
+  if (encounterId) {
+    params.push(String(encounterId));
+  }
+
+  if (fin != null && String(fin).trim() !== "") {
+    params.push(String(fin).trim());
   }
 
   params.push(clampLimit(limit, DEFAULT_LIST_LIMIT));
@@ -411,6 +459,22 @@ async function getLatestProgressNote(pool, clinicalContext, options = {}) {
   return list[0] || null;
 }
 
+/**
+ * List clinical notes with optional note-type / encounter / FIN filters.
+ * Reuses the same authorized SQL path as progress-note tools.
+ */
+async function listClinicalNotes(pool, clinicalContext, options = {}) {
+  return listProgressNotes(pool, clinicalContext, options);
+}
+
+async function getLatestClinicalNote(pool, clinicalContext, options = {}) {
+  const list = await listClinicalNotes(pool, clinicalContext, {
+    ...options,
+    limit: 1,
+  });
+  return list[0] || null;
+}
+
 module.exports = {
   ELIGIBLE_STATUSES,
   DEFAULT_LIST_LIMIT,
@@ -419,10 +483,13 @@ module.exports = {
   clampLimit,
   clampPageSize,
   isEmptyNoteContent,
+  buildProgressNoteFilters,
   buildProgressNoteQuery,
   buildQueryParams,
   listProgressNotes,
+  listClinicalNotes,
   listEligibleProgressNotesPage,
   listAllEligibleProgressNotes,
   getLatestProgressNote,
+  getLatestClinicalNote,
 };

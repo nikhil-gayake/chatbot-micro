@@ -88,7 +88,45 @@ function requireWritablePatientContext(clinicalContext) {
 }
 
 /**
+ * Display name for an assigned provider/resident user row.
+ * Does not invent titles; never returns a UUID.
+ */
+function formatAssigneeDisplayName(row) {
+  if (!row) return null;
+  const base =
+    String(row.name || "").trim() ||
+    `${row.first_name || ""} ${row.last_name || ""}`.trim() ||
+    String(row.email || "").trim() ||
+    null;
+  if (!base) return null;
+  const cred = String(row.credential || "").trim();
+  if (cred && !base.includes(cred)) return `${base} ${cred}`.trim();
+  return base;
+}
+
+/**
+ * Preview label for Current Provider / Current Resident.
+ * null id → Not assigned; id without resolvable practice-scoped name → Name unavailable.
+ */
+function assigneePreviewLabel(id, displayName) {
+  if (id == null || String(id).trim() === "") return "Not assigned";
+  const name = String(displayName || "").trim();
+  if (!name) return "Name unavailable";
+  // Never surface raw UUIDs even if a caller mistakenly passed the id as name
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      name,
+    )
+  ) {
+    return "Name unavailable";
+  }
+  return name;
+}
+
+/**
  * Load encounter only if it belongs to the authorized patient + practice.
+ * Provider/resident names are resolved only when the user belongs to the
+ * same practice (via user_location_access → locations).
  */
 async function loadAuthorizedEncounter(pool, clinicalContext, encounterId) {
   requireWritablePatientContext(clinicalContext);
@@ -117,15 +155,53 @@ async function loadAuthorizedEncounter(pool, clinicalContext, encounterId) {
         e.sidelist_reason,
         l.practice_id,
         l.location_name,
-        TRIM(
-          COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')
+        NULLIF(
+          TRIM(
+            COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')
+            || CASE
+              WHEN NULLIF(TRIM(COALESCE(u.credential, '')), '') IS NOT NULL
+              THEN ' ' || TRIM(u.credential)
+              ELSE ''
+            END
+          ),
+          ''
         ) AS provider_name,
-        u.credential AS provider_credential
+        u.credential AS provider_credential,
+        NULLIF(
+          TRIM(
+            COALESCE(res.first_name, '') || ' ' || COALESCE(res.last_name, '')
+            || CASE
+              WHEN NULLIF(TRIM(COALESCE(res.credential, '')), '') IS NOT NULL
+              THEN ' ' || TRIM(res.credential)
+              ELSE ''
+            END
+          ),
+          ''
+        ) AS resident_name,
+        res.credential AS resident_credential
       FROM public.encounters e
       INNER JOIN public.locations l
         ON l.id = e.location_id
       LEFT JOIN public.users u
         ON u.id = e.provider_id
+       AND EXISTS (
+         SELECT 1
+         FROM public.user_location_access ula
+         INNER JOIN public.locations loc
+           ON loc.id = ula.location_id
+         WHERE ula.user_id = u.id
+           AND loc.practice_id = l.practice_id
+       )
+      LEFT JOIN public.users res
+        ON res.id = e.resident_id
+       AND EXISTS (
+         SELECT 1
+         FROM public.user_location_access ula
+         INNER JOIN public.locations loc
+           ON loc.id = ula.location_id
+         WHERE ula.user_id = res.id
+           AND loc.practice_id = l.practice_id
+       )
       WHERE e.id = ?
         AND e.patient_id = ?
         AND l.practice_id = ?
@@ -308,6 +384,23 @@ async function previewEncounterSeenChange(pool, clinicalContext, {
     role: resolvedRole,
   });
 
+  const providerDisplay = formatAssigneeDisplayName({
+    name: row.provider_name,
+    credential: row.provider_credential,
+  });
+  const residentDisplay = formatAssigneeDisplayName({
+    name: row.resident_name,
+    credential: row.resident_credential,
+  });
+  const currentProviderLabel = assigneePreviewLabel(
+    row.provider_id,
+    providerDisplay,
+  );
+  const currentResidentLabel = assigneePreviewLabel(
+    row.resident_id,
+    residentDisplay,
+  );
+
   const previewText = [
     targetSeen
       ? "I can mark this encounter as SEEN."
@@ -316,9 +409,9 @@ async function previewEncounterSeenChange(pool, clinicalContext, {
     `Current status: ${row.visit_status || "—"}`,
     `Encounter ID: ${row.id}`,
     `Location: ${row.location_name || "—"}`,
-    `Current provider_id: ${row.provider_id || "(none)"}`,
-    `Current resident_id: ${row.resident_id || "(none)"}`,
-    `Current is_not_seen: ${row.is_not_seen === true ? "true" : "false"} (unchanged by this action)`,
+    "",
+    `Current Provider: ${currentProviderLabel}`,
+    `Current Resident: ${currentResidentLabel}`,
     "",
     ...formatSideEffectLines(effects, { targetSeen }),
     "",
@@ -334,6 +427,8 @@ async function previewEncounterSeenChange(pool, clinicalContext, {
     dateOfService: row.date_of_service,
     currentStatus: row.visit_status,
     targetSeen,
+    currentProviderName: currentProviderLabel,
+    currentResidentName: currentResidentLabel,
     sideEffects: effects,
     previewText,
     payload: {
@@ -611,6 +706,8 @@ module.exports = {
   resolveVisitStatuses,
   predictSeenPatchSideEffects,
   formatSideEffectLines,
+  formatAssigneeDisplayName,
+  assigneePreviewLabel,
   mapJwtToRoundingSeenRole,
   resolveRoundingSeenRoleFromAuth,
 };

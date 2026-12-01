@@ -14,9 +14,15 @@ const {
 const {
   getLatestProgressNote,
   listProgressNotes,
+  listClinicalNotes,
   clampLimit,
   DEFAULT_LIST_LIMIT,
+  ELIGIBLE_STATUSES,
 } = require("../progressNoteService");
+const {
+  resolveRequestedNoteFilter,
+  formatEvidenceNote,
+} = require("../clinicalNoteRetrieval");
 const {
   listPatientEncounters,
   DEFAULT_LIST_LIMIT: ENCOUNTER_DEFAULT_LIMIT,
@@ -168,12 +174,109 @@ async function loadAuthorizedChartForTool(pool, clinicalContext, authorizedPatie
 function ensureRegistered() {
   if (
     getTool("get_latest_progress_note") &&
+    getTool("get_clinical_note") &&
     getTool("get_patient_encounters") &&
     getTool("get_documented_medications") &&
     getTool("get_documented_diagnoses") &&
     getTool("search_clinical_notes_keyword")
   ) {
     return;
+  }
+
+  if (!getTool("get_clinical_note")) {
+    registerTool({
+      name: "get_clinical_note",
+      description:
+        "Retrieve a stored clinical note for the active authorized patient by note type. " +
+        "Supports IMC consult notes, consultation notes, SOAP, progress notes, H&P, discharge, " +
+        "or the latest clinical note of any type. Returns original transcript and generated summary separately. " +
+        "Use for 'give me IMC consult note', 'show clinical note', 'latest progress note'. " +
+        "Does not invent note content. Prefer this over progress-note-only tools when the type is not progress_note.",
+      riskLevel: "R0",
+      writeCapable: false,
+      requiresPatient: true,
+      requiresPractice: true,
+      parametersJsonSchema: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description:
+              "The clinician's note request text (e.g. 'IMC consult note', 'progress note', 'clinical note').",
+          },
+          includeDraft: {
+            type: "boolean",
+            description: "When true (default), include Draft notes as well as Final/Signed.",
+          },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+      validate(args) {
+        if (!String(args.query || "").trim()) {
+          throw new Error("query is required");
+        }
+      },
+      async execute({ args, clinicalContext, pool }) {
+        const filter = resolveRequestedNoteFilter(args.query);
+        const encounterId = clinicalContext.encounterId
+          ? String(clinicalContext.encounterId)
+          : null;
+        if (!encounterId) {
+          return {
+            found: false,
+            label: filter.label,
+            noteTypes: filter.noteTypes,
+            evidence: [],
+            message:
+              "No encounter is selected. Select an encounter for this patient, then ask for the clinical note again.",
+          };
+        }
+        const includeDraft = args.includeDraft !== false;
+        const notes = await listClinicalNotes(pool, clinicalContext, {
+          includeDraft,
+          statuses: includeDraft
+            ? [...ELIGIBLE_STATUSES, "Draft"]
+            : ELIGIBLE_STATUSES,
+          noteTypes: filter.noteTypes,
+          anyNoteType: filter.anyNoteType,
+          encounterId,
+          limit: 5,
+        });
+        if (!notes.length) {
+          return {
+            found: false,
+            label: filter.label,
+            noteTypes: filter.noteTypes,
+            evidence: [],
+            message: filter.anyNoteType
+              ? "No saved clinical note was found for the selected encounter."
+              : `No matching saved ${filter.label} was found for the selected encounter.`,
+          };
+        }
+        if (notes.length > 1) {
+          return {
+            found: true,
+            multiple: true,
+            label: filter.label,
+            noteTypes: filter.noteTypes,
+            count: notes.length,
+            evidence: notes.map(evidencePayload),
+            message:
+              `Found ${notes.length} saved notes for the selected encounter. ` +
+              `Ask which note type to return (do not invent content).`,
+          };
+        }
+        return {
+          found: true,
+          label: filter.label,
+          noteTypes: filter.noteTypes,
+          count: 1,
+          evidence: notes.map(evidencePayload),
+          formattedNote: formatEvidenceNote(notes[0], filter),
+        };
+      },
+    });
   }
 
   if (!getTool("get_patient_encounters")) {

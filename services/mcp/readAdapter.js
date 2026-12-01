@@ -26,6 +26,7 @@ const { logInfo, logError } = require("../../utils/safeLog");
 const MCP_READ_TOOL_ALLOWLIST = Object.freeze([
   "get_latest_progress_note",
   "get_recent_progress_notes",
+  "get_clinical_note",
   "get_patient_encounters",
   "get_patient_clinical_summary",
   "get_documented_medications",

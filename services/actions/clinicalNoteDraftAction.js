@@ -231,9 +231,14 @@ function ensureDraftUnderPatientHeader({
   return `${header}${bodyHtml}`;
 }
 
+/** Named note types used to detect create/generate draft writes. */
+const CREATEABLE_NOTE_TYPE_RE =
+  /\b(imc\b[\s\S]{0,40}\b(?:consult(?:ation)?\s+)?note|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note|h\s*&\s*p|history\s+and\s+physical|discharge\s+(?:summary|note)|note)\b/i;
+
 /**
  * Detect generate/save/update clinical note draft write intents.
  * Plain "prepare a note" / summarize-only must NOT match.
+ * "Create an IMC Consult Note" DOES match (draft via ActionGateway).
  */
 function detectSaveClinicalNoteDraftIntent(prompt) {
   const lower = String(prompt || "")
@@ -241,17 +246,23 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
     .trim();
   if (!lower) return null;
 
-  const hasNote = /\b(note|soap|progress\s+note|consult(?:ation)?\s+note|h\s*&\s*p|clinical\s+note)\b/.test(
-    lower,
-  );
+  const hasNote = CREATEABLE_NOTE_TYPE_RE.test(lower);
   if (!hasNote) return null;
 
+  // Explicit persist / unsigned-save language
   const wantsPersist =
     /\b(save|update|persist|overwrite|write\s+back|commit)\b/.test(lower) ||
     /\bsave\s+or\s+update\b/.test(lower) ||
     /\bwithout\s+sign(?:ing)?\b/.test(lower);
 
-  if (!wantsPersist) return null;
+  // Create/generate a specific clinical note → draft save workflow
+  // (instruction verbs near the start win over keywords buried in pasted text).
+  const instructionHead = lower.slice(0, 400);
+  const wantsCreateDraft =
+    /\b(create|generate)\b/.test(instructionHead) &&
+    CREATEABLE_NOTE_TYPE_RE.test(instructionHead);
+
+  if (!wantsPersist && !wantsCreateDraft) return null;
 
   // Status / signing-only questions are not this method
   if (
@@ -267,6 +278,14 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
     /\b(summarized?\s+notes?|rewrite\s+the\s+summary|summar(?:y|ies)\b)/.test(
       lower,
     )
+  ) {
+    return null;
+  }
+
+  // Retrieval-only ("provide / give me the note") is not create/save
+  if (
+    /\b(provide|give|show|display|fetch|retrieve|open)\b/.test(instructionHead) &&
+    !/\b(create|generate|save|update|prepare|draft)\b/.test(instructionHead)
   ) {
     return null;
   }
@@ -292,6 +311,12 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
 
 function detectNoteType(prompt) {
   const lower = String(prompt || "").toLowerCase();
+  if (/\bimc\b/.test(lower) && /\bprogress\b/.test(lower)) {
+    return "imc_progress_note";
+  }
+  if (/\bimc\b/.test(lower) && /\b(consult|note)\b/.test(lower)) {
+    return "imc_consult_note";
+  }
   if (lower.includes("progress note")) return "progress_note";
   if (lower.includes("soap")) return "soap";
   if (
@@ -356,6 +381,177 @@ function formatDosForNotesApi(dos) {
   if (iso) return `${iso[2]}-${iso[3]}-${iso[1]}`;
   // Already MM-DD-YYYY or similar
   return s.replace(/\//g, "-");
+}
+
+function normalizeIdentityToken(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/\b(dr|mr|mrs|ms|miss|md|do|np|pa)\b\.?/g, " ")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Extract patient-identity hints from clinician-pasted clinical content.
+ * Used only to BLOCK mismatched chart writes — never to switch context.
+ * Only labeled identity fields (Patient Name / Name / MRN / DOB) count —
+ * never free-text "Last, First" guesses from clinical prose.
+ */
+function extractIdentityHintsFromClinicalText(text) {
+  const raw = String(text || "");
+  if (!raw.trim()) return null;
+
+  const hints = {
+    fullName: null,
+    mrn: null,
+    dob: null,
+  };
+
+  const mrnMatch = raw.match(
+    /\b(?:mrn|medical\s*record\s*(?:number|#)?)\s*[:#-]?\s*([A-Za-z0-9\-]+)/i,
+  );
+  if (mrnMatch) hints.mrn = String(mrnMatch[1] || "").trim();
+
+  const dobMatch = raw.match(
+    /\b(?:dob|date\s*of\s*birth)\s*[:\-]?\s*([0-9]{1,4}[\/\-][0-9]{1,2}[\/\-][0-9]{1,4})/i,
+  );
+  if (dobMatch) hints.dob = String(dobMatch[1] || "").trim();
+
+  const nameMatch =
+    raw.match(/\bpatient\s*name\s*[:\-]\s*([^\n\r]+)/i) ||
+    raw.match(/(?:^|\n)\s*name\s*[:\-]\s*([^\n\r]+)/i);
+
+  if (nameMatch) {
+    let name = String(nameMatch[1] || "").trim();
+    name = name
+      .split(/\b(?:MRN|DOB|Age|Sex|Gender|FIN|Date\s*of\s*Birth)\b/i)[0]
+      .replace(/[|;].*$/, "")
+      .replace(/\s+/g, " ")
+      .replace(/^[\s,:.\-]+|[\s,:.\-]+$/g, "")
+      .trim();
+    // Ignore non-name leftovers
+    if (name && /[A-Za-z]{2,}/.test(name) && name.split(/\s+/).length <= 6) {
+      hints.fullName = name;
+    }
+  }
+
+  if (!hints.fullName && !hints.mrn && !hints.dob) return null;
+  return hints;
+}
+
+function namesLikelySame(activeFirst, activeLast, hintedFullName) {
+  const hinted = normalizeIdentityToken(hintedFullName);
+  const first = normalizeIdentityToken(activeFirst);
+  const last = normalizeIdentityToken(activeLast);
+  if (!hinted) return true;
+  if (!first && !last) return true;
+
+  const commaForm = String(hintedFullName || "").includes(",");
+  const tokens = hinted.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+
+  // Single token → treat as last-name-only hint
+  if (tokens.length === 1) {
+    return !last || tokens[0] === last;
+  }
+
+  if (commaForm) {
+    const hLast = tokens[0];
+    const hFirst = tokens[1] || "";
+    if (last && hLast && last !== hLast) return false;
+    if (
+      first &&
+      hFirst &&
+      first !== hFirst &&
+      !first.startsWith(hFirst) &&
+      !hFirst.startsWith(first)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  const hintedLast = tokens[tokens.length - 1];
+  const hintedFirst = tokens[0];
+
+  if (last && hintedLast && last !== hintedLast) return false;
+  if (
+    first &&
+    hintedFirst &&
+    first !== hintedFirst &&
+    !first.startsWith(hintedFirst) &&
+    !hintedFirst.startsWith(first)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Compare pasted clinical identity vs authorized active patient.
+ * @returns {{ ok: true } | { ok: false, message: string, hints: object, active: object }}
+ */
+function evaluateClinicalIdentityMatch(activePatient, clinicalText) {
+  const hints = extractIdentityHintsFromClinicalText(clinicalText);
+  if (!hints) return { ok: true, hints: null };
+
+  const active = {
+    firstName: activePatient?.first_name || activePatient?.firstName || "",
+    lastName: activePatient?.last_name || activePatient?.lastName || "",
+    mrn: activePatient?.mrn || "",
+    dob: activePatient?.dob || "",
+  };
+  const activeLabel =
+    `${active.lastName}${active.lastName && active.firstName ? ", " : ""}${active.firstName}`.trim() ||
+    "the selected patient";
+
+  if (hints.mrn && active.mrn) {
+    const a = String(active.mrn).replace(/\s+/g, "").toLowerCase();
+    const h = String(hints.mrn).replace(/\s+/g, "").toLowerCase();
+    if (a && h && a !== h) {
+      return {
+        ok: false,
+        hints,
+        active,
+        message:
+          `Identity mismatch: the supplied clinical content references MRN ${hints.mrn}, ` +
+          `but the selected patient is ${activeLabel} (MRN ${active.mrn}). ` +
+          `I did not create a note. Verify the correct patient/encounter and try again.`,
+      };
+    }
+  }
+
+  if (hints.fullName && !namesLikelySame(active.firstName, active.lastName, hints.fullName)) {
+    return {
+      ok: false,
+      hints,
+      active,
+      message:
+        `Identity mismatch: the supplied clinical content appears to identify ` +
+        `"${hints.fullName}", but the selected patient is ${activeLabel}. ` +
+        `I did not create a note or change the selected patient. ` +
+        `Please verify the intended patient and encounter, then retry.`,
+    };
+  }
+
+  return { ok: true, hints, active };
+}
+
+async function assertClinicalContentMatchesActivePatient(
+  pool,
+  clinicalContext,
+  clinicalText,
+) {
+  const demographics = await readAuthorizedPatientDemographics(
+    pool,
+    clinicalContext,
+  );
+  const verdict = evaluateClinicalIdentityMatch(demographics, clinicalText);
+  return {
+    ...verdict,
+    activePatientId: clinicalContext?.patientId || null,
+  };
 }
 
 function isRestrictedNoteStatus(status) {
@@ -551,6 +747,29 @@ async function previewClinicalNoteDraftSave(pool, clinicalContext, args = {}) {
   const clinicalFacts =
     String(args.clinicalFacts || "").trim() ||
     extractClinicalFactsFromPrompt(args.hintPrompt || "");
+
+  // Never attach another patient's pasted content to the selected chart
+  const identity = await assertClinicalContentMatchesActivePatient(
+    pool,
+    clinicalContext,
+    `${clinicalFacts}\n${args.hintPrompt || ""}\n${args.draftText || ""}`,
+  );
+  if (!identity.ok) {
+    logInfo("clinicalNoteDraft.identity_mismatch", {
+      activePatientId: clinicalContext.patientId,
+      encounterId: String(encounterId),
+      hintedName: identity.hints?.fullName || null,
+      hintedMrn: identity.hints?.mrn || null,
+    });
+    return {
+      ok: true,
+      noop: true,
+      encounterId: String(encounterId),
+      previewText: identity.message,
+      payload: null,
+      identityMismatch: true,
+    };
+  }
 
   let draftText = String(args.draftText || "").trim();
   if (!draftText) {
@@ -796,6 +1015,9 @@ module.exports = {
   detectSaveClinicalNoteDraftIntent,
   detectNoteType,
   extractClinicalFactsFromPrompt,
+  extractIdentityHintsFromClinicalText,
+  evaluateClinicalIdentityMatch,
+  assertClinicalContentMatchesActivePatient,
   formatDosForNotesApi,
   isRestrictedNoteStatus,
   resolveEncounterTargetForWrite,

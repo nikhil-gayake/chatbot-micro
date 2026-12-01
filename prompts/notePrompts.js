@@ -164,8 +164,11 @@ PLAN:
 
 STRICT RULES:
 - Use ONLY the PATIENT object below for demographics in the note header.
-- Never leave a section empty — use documented data or clearly reasoned clinical inference.
-- Always complete the full note — never truncate.
+- Use ONLY facts present in SUMMARIZED NOTES / RAW TRANSCRIPTS below.
+- Do NOT invent ROS, exam findings, labs, assessment, or plan items.
+- If a section has no documented data, write "Not documented in retrieved records."
+- Never fabricate a negative 14-system review of systems.
+- Always complete the full note skeleton — never truncate.
 
 ${buildNoteHeaderBlock(patientData, prompt)}
 
@@ -223,7 +226,10 @@ PLAN:
 
 STRICT RULES:
 - Use ONLY the PATIENT object for demographics in the header.
-- Every section must contain substantive clinical content.
+- Use ONLY facts present in SUMMARIZED NOTES / RAW TRANSCRIPTS below.
+- Do NOT invent ROS, exam findings, labs, assessment, or plan items.
+- If a section has no documented data, write "Not documented in retrieved records."
+- Never fabricate a negative review of systems.
 - Never truncate.
 
 ${buildNoteHeaderBlock(patientData, prompt)}
@@ -286,7 +292,10 @@ RECOMMENDATIONS (numbered):
 STRICT RULES:
 - Use ONLY the PATIENT object for demographics in the header.
 - State the consulting specialty clearly.
-- All sections must contain clinical content — never truncate.
+- Use ONLY facts present in SUMMARIZED NOTES / RAW TRANSCRIPTS below.
+- Do NOT invent ROS, exam findings, impression, or recommendations.
+- If a section has no documented data, write "Not documented in retrieved records."
+- Never truncate.
 
 ${buildNoteHeaderBlock(patientData, prompt)}
 
@@ -491,7 +500,12 @@ PLAN:
 STRICT RULES:
 - Use the most recent visit unless a specific date is requested.
 - Use ONLY the PATIENT object for demographics in the header.
-- Complete the full note — never truncate.
+- Use ONLY facts present in SUMMARIZED NOTES / RAW TRANSCRIPTS below.
+- Do NOT invent clinical findings, assessment, or plan.
+- Never fabricate a negative 14-system review of systems or undocumented exam findings.
+- If data is missing, write "Not documented in retrieved records."
+- This path is for GENERATE requests only; retrieval of stored notes is handled separately.
+- Complete the full note skeleton — never truncate.
 
 ${buildNoteHeaderBlock(patientData, prompt)}
 

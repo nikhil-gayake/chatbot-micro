@@ -51,9 +51,14 @@ const pass = (name, ok, detail) => {
 };
 
 const practiceA = "11111111-1111-4111-8111-111111111111";
+const practiceB = "22222222-2222-4222-8222-222222222222";
 const patientA = "33333333-3333-4333-8333-333333333333";
 const patientB = "66666666-6666-4666-8666-666666666666";
 const actorId = "44444444-4444-4444-8444-444444444444";
+const providerJohn = "55555555-5555-4555-8555-555555555555";
+const residentAshley = "77777777-7777-4777-8777-777777777777";
+const orphanProvider = "88888888-8888-4888-8888-888888888888";
+const crossPracticeProvider = "99999999-9999-4999-8999-999999999999";
 const encounterId = "fd32c709-289a-4e0b-900c-9980fc9ec043";
 
 function authorizedContext(overrides = {}) {
@@ -66,7 +71,15 @@ function authorizedContext(overrides = {}) {
   });
 }
 
-function memoryPool() {
+function formatUserName(user) {
+  if (!user) return null;
+  const base = `${user.first_name || ""} ${user.last_name || ""}`.trim();
+  if (!base) return null;
+  const cred = String(user.credential || "").trim();
+  return cred && !base.includes(cred) ? `${base} ${cred}` : base;
+}
+
+function memoryPool(seed = {}) {
   const encounters = new Map();
   encounters.set(encounterId, {
     id: encounterId,
@@ -74,6 +87,7 @@ function memoryPool() {
     visit_status: "Completed",
     visit_type: "IP Visit",
     provider_id: actorId,
+    resident_id: null,
     seen_by_user_id: actorId,
     seen_by_role: "DOCTOR",
     seen_at: "2026-11-17 10:00:00",
@@ -82,13 +96,77 @@ function memoryPool() {
     is_delete: false,
     practice_id: practiceA,
     location_name: "THE UNIVERSITY R",
+    ...seed.encounter,
   });
+
+  const users = new Map(
+    Object.entries({
+      [actorId]: {
+        id: actorId,
+        first_name: "Auth",
+        last_name: "Doctor",
+        credential: "MD",
+        practice_id: practiceA,
+      },
+      [providerJohn]: {
+        id: providerJohn,
+        first_name: "John",
+        last_name: "Smith",
+        credential: "MD",
+        practice_id: practiceA,
+      },
+      [residentAshley]: {
+        id: residentAshley,
+        first_name: "Ashley",
+        last_name: "Martin",
+        credential: "",
+        practice_id: practiceA,
+      },
+      [orphanProvider]: {
+        id: orphanProvider,
+        first_name: "",
+        last_name: "",
+        credential: "",
+        practice_id: practiceA,
+        blank: true,
+      },
+      [crossPracticeProvider]: {
+        id: crossPracticeProvider,
+        first_name: "Other",
+        last_name: "Practice",
+        credential: "MD",
+        practice_id: practiceB,
+      },
+      ...(seed.users || {}),
+    }).map(([id, u]) => [id, u]),
+  );
 
   const actions = new Map();
   const visitStatuses = ["Completed", "Not Seen", "Seen"];
 
+  function hydrateEncounterRow(row, practiceId) {
+    const provider = users.get(row.provider_id);
+    const resident = users.get(row.resident_id);
+    const providerOk =
+      provider &&
+      !provider.blank &&
+      String(provider.practice_id) === String(practiceId);
+    const residentOk =
+      resident &&
+      !resident.blank &&
+      String(resident.practice_id) === String(practiceId);
+    return {
+      ...row,
+      provider_name: providerOk ? formatUserName(provider) : null,
+      provider_credential: providerOk ? provider.credential || null : null,
+      resident_name: residentOk ? formatUserName(resident) : null,
+      resident_credential: residentOk ? resident.credential || null : null,
+    };
+  }
+
   return {
     encounters,
+    users,
     actions,
     async execute(sql, params = []) {
       const text = String(sql);
@@ -122,7 +200,8 @@ function memoryPool() {
               e.practice_id === practiceId &&
               !e.is_delete,
           )
-          .slice(0, limit);
+          .slice(0, limit)
+          .map((e) => hydrateEncounterRow(e, practiceId));
         return [rows];
       }
 
@@ -140,7 +219,7 @@ function memoryPool() {
           row.practice_id === practiceId &&
           !row.is_delete
         ) {
-          return [[row]];
+          return [[hydrateEncounterRow(row, practiceId)]];
         }
         return [[]];
       }
@@ -555,13 +634,167 @@ async function main() {
     );
   }
 
+  console.log("\n=== UNIT: provider/resident display names in preview ===");
+
+  {
+    const {
+      assigneePreviewLabel,
+    } = require("../services/actions/encounterSeenAction");
+    pass(
+      "18a label helpers",
+      assigneePreviewLabel(null, null) === "Not assigned" &&
+        assigneePreviewLabel(providerJohn, null) === "Name unavailable" &&
+        assigneePreviewLabel(providerJohn, "John Smith MD") === "John Smith MD" &&
+        assigneePreviewLabel(providerJohn, providerJohn) === "Name unavailable",
+    );
+  }
+
+  {
+    // Both assigned
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: providerJohn,
+      resident_id: residentAshley,
+      seen_by_user_id: null,
+      seen_at: null,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    const providerLine = (preview.previewText.match(/^Current Provider:.*$/im) || [
+      "",
+    ])[0];
+    const residentLine = (preview.previewText.match(/^Current Resident:.*$/im) || [
+      "",
+    ])[0];
+    pass(
+      "18 both provider + resident names",
+      /Current Provider: John Smith MD/i.test(providerLine) &&
+        /Current Resident: Ashley Martin/i.test(residentLine) &&
+        !new RegExp(providerJohn, "i").test(providerLine) &&
+        !new RegExp(residentAshley, "i").test(residentLine) &&
+        !/provider_id|\(none\)/i.test(providerLine + "\n" + residentLine),
+      `${providerLine} | ${residentLine}`,
+    );
+  }
+
+  {
+    // Provider assigned, resident null
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: providerJohn,
+      resident_id: null,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    pass(
+      "19 provider assigned, resident Not assigned",
+      /Current Provider: John Smith MD/i.test(preview.previewText) &&
+        /Current Resident: Not assigned/i.test(preview.previewText),
+    );
+  }
+
+  {
+    // Provider null, resident assigned
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: null,
+      resident_id: residentAshley,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    pass(
+      "20 provider Not assigned, resident assigned",
+      /Current Provider: Not assigned/i.test(preview.previewText) &&
+        /Current Resident: Ashley Martin/i.test(preview.previewText),
+    );
+  }
+
+  {
+    // Both null
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: null,
+      resident_id: null,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    pass(
+      "21 both Not assigned",
+      /Current Provider: Not assigned/i.test(preview.previewText) &&
+        /Current Resident: Not assigned/i.test(preview.previewText),
+    );
+  }
+
+  {
+    // ID exists but blank/unresolvable name
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: orphanProvider,
+      resident_id: null,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    pass(
+      "22 unresolved provider → Name unavailable",
+      /Current Provider: Name unavailable/i.test(preview.previewText) &&
+        !new RegExp(orphanProvider, "i").test(preview.previewText),
+    );
+  }
+
+  {
+    // Cross-practice user must not be exposed by name
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: crossPracticeProvider,
+      resident_id: null,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    pass(
+      "23 cross-practice provider not exposed",
+      /Current Provider: Name unavailable/i.test(preview.previewText) &&
+        !/Other Practice/i.test(preview.previewText) &&
+        !new RegExp(crossPracticeProvider, "i").test(preview.previewText),
+    );
+  }
+
+  {
+    // Authenticated actor ≠ assigned provider display
+    Object.assign(pool.encounters.get(encounterId), {
+      visit_status: "Not Seen",
+      provider_id: providerJohn,
+      resident_id: null,
+    });
+    const preview = await previewEncounterSeenChange(pool, ctx, {
+      encounterId,
+      seen: true,
+    });
+    pass(
+      "24 shows assigned provider, not authenticated actor name",
+      /Current Provider: John Smith MD/i.test(preview.previewText) &&
+        !/Auth Doctor/i.test(preview.previewText),
+    );
+  }
+
   // Optional: ensure migration applies cleanly (non-fatal — env DB may be unavailable)
   try {
     await applyMigrations();
-    pass("18 action + bm25 migrations apply", true);
+    pass("25 action + bm25 migrations apply", true);
   } catch (err) {
     pass(
-      "18 action + bm25 migrations apply (skipped if DB unavailable)",
+      "25 action + bm25 migrations apply (skipped if DB unavailable)",
       /ECONNREFUSED|password|does not exist|unterminated|connect/i.test(
         String(err.message || ""),
       ),

@@ -625,9 +625,36 @@ async function dispatchToHandler({
     return handleAnalytics({ patientData, history, prompt: promptWithPreferences });
   }
 
+  // Grounded note retrieval (any intent) — never invent IMC/consult/clinical note body
+  if (patientBound && pool) {
+    try {
+      const {
+        detectNoteRetrievalRequest,
+        retrieveClinicalNotesForPrompt,
+      } = require("../services/clinicalNoteRetrieval");
+      if (detectNoteRetrievalRequest(prompt)) {
+        const retrieved = await retrieveClinicalNotesForPrompt({
+          pool,
+          clinicalContext,
+          prompt,
+          includeDraft: true,
+        });
+        if (retrieved?.message) return retrieved.message;
+      }
+    } catch (err) {
+      logError("clinicalNote.retrieval.dispatch", err);
+    }
+  }
+
   switch (intent) {
     case INTENTS.NOTE:
-      return handleNote({ patientData, history, prompt: promptWithPreferences });
+      return handleNote({
+        patientData,
+        history,
+        prompt: promptWithPreferences,
+        clinicalContext,
+        pool,
+      });
     case INTENTS.DISCHARGE:
       return handleDischarge({ patientData, history, prompt: promptWithPreferences });
     case INTENTS.CLINICAL_QA:
@@ -992,7 +1019,7 @@ const generateWithHistory = async (req, res) => {
     const reviewedQuestion = !demographicRequest && hasPatientContext
       ? answerCache.cacheableQuestion(prompt, { intent: INTENTS.CLINICAL_QA }, [])
       : null;
-    const classification = demographicRequest
+    let classification = demographicRequest
       ? await classifyIntentForTurn(prompt, {
           hasPatientContext: true,
           history: historyForClassify,
@@ -1010,6 +1037,34 @@ const generateWithHistory = async (req, res) => {
           // Tests/CI can disable with INTENT_USE_GEMINI=0
           useGemini: process.env.INTENT_USE_GEMINI !== "0",
         });
+
+    // Defense: create/generate clinical note draft must stay on the draft
+    // workflow even if Gemini/rules mislabeled it as PATIENT_LOOKUP /
+    // ENCOUNTER_LIST because of pasted "Patient Name:" / visit-history text.
+    try {
+      const {
+        detectSaveClinicalNoteDraftIntent,
+        detectNoteType,
+        METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
+      } = require("../services/actions/clinicalNoteDraftAction");
+      if (detectSaveClinicalNoteDraftIntent(prompt)) {
+        classification = createIntentResult({
+          intent: INTENTS.WORKFLOW_ACTION,
+          source: "rules",
+          reason: "create/save clinical note draft",
+          methodName: SAVE_NOTE_DRAFT_METHOD,
+          methodPayload: {
+            ...(classification.methodPayload || {}),
+            noteType: detectNoteType(prompt),
+          },
+          nextAction: "route_method",
+          confidence: Math.max(Number(classification.confidence) || 0, 0.92),
+        });
+      }
+    } catch {
+      // keep original classification
+    }
+
     req.intentClassification = classification;
     logInfo("intent.classified", {
       intent: classification.intent,
@@ -1240,7 +1295,26 @@ const generateWithHistory = async (req, res) => {
             intentAllowsChartTools(classification.intent))
         ) {
           let namedBindAttempted = false;
-          if (allowsNamedPatientClinicalBind(classification.intent)) {
+          // Never auto-bind a patient from names inside pasted clinical note
+          // content (e.g. "Patient Name: Ronald …" while creating an IMC note).
+          let skipNamedBindForNoteDraft = false;
+          try {
+            const {
+              detectSaveClinicalNoteDraftIntent,
+            } = require("../services/actions/clinicalNoteDraftAction");
+            skipNamedBindForNoteDraft = Boolean(
+              detectSaveClinicalNoteDraftIntent(prompt) ||
+                classification?.methodName ===
+                  "save_encounter_clinical_note_draft",
+            );
+          } catch {
+            skipNamedBindForNoteDraft = false;
+          }
+
+          if (
+            allowsNamedPatientClinicalBind(classification.intent) &&
+            !skipNamedBindForNoteDraft
+          ) {
             namedBindAttempted = true;
             let bindResult;
             try {
@@ -1405,11 +1479,35 @@ const generateWithHistory = async (req, res) => {
             });
             if (!savedUserNeedPatient) return sessionNotFound(res);
 
-            const needPatientMsg =
-              namedBindAttempted &&
-              allowsNamedPatientClinicalBind(classification.intent)
-                ? "Please select a patient first, or include the patient's name (e.g. Last, First) in your request."
-                : NO_PATIENT_MESSAGE;
+            let needPatientMsg = NO_PATIENT_MESSAGE;
+            try {
+              const {
+                detectSaveClinicalNoteDraftIntent,
+              } = require("../services/actions/clinicalNoteDraftAction");
+              if (
+                detectSaveClinicalNoteDraftIntent(prompt) ||
+                classification?.methodName ===
+                  "save_encounter_clinical_note_draft"
+              ) {
+                needPatientMsg =
+                  "Please select a patient first before creating a clinical note. " +
+                  "I will not create a note from pasted clinical content alone.";
+              } else if (
+                namedBindAttempted &&
+                allowsNamedPatientClinicalBind(classification.intent)
+              ) {
+                needPatientMsg =
+                  "Please select a patient first, or include the patient's name (e.g. Last, First) in your request.";
+              }
+            } catch {
+              if (
+                namedBindAttempted &&
+                allowsNamedPatientClinicalBind(classification.intent)
+              ) {
+                needPatientMsg =
+                  "Please select a patient first, or include the patient's name (e.g. Last, First) in your request.";
+              }
+            }
             const savedAssistantNeed = await saveOwnedChatMessage({
               sessionId: dbSessionId,
               userId,
@@ -1948,10 +2046,24 @@ const generateWithHistory = async (req, res) => {
 
     // Named-patient clinical writes (e.g. "sign today Wright, Samuel note") may
     // resolve a practice-authorized patient before refusing / asking to select.
+    // Never bind from names inside pasted clinical note bodies.
+    let skipNamedBindForNoteDraftAsk = false;
+    try {
+      const {
+        detectSaveClinicalNoteDraftIntent,
+      } = require("../services/actions/clinicalNoteDraftAction");
+      skipNamedBindForNoteDraftAsk = Boolean(
+        detectSaveClinicalNoteDraftIntent(prompt) ||
+          classification?.methodName === "save_encounter_clinical_note_draft",
+      );
+    } catch {
+      skipNamedBindForNoteDraftAsk = false;
+    }
     let selectedPatientId = patientId;
     if (
       !selectedPatientId &&
-      allowsNamedPatientClinicalBind(classification.intent)
+      allowsNamedPatientClinicalBind(classification.intent) &&
+      !skipNamedBindForNoteDraftAsk
     ) {
       const named = await resolveNamedPatientFromPrompt(
         pool,
