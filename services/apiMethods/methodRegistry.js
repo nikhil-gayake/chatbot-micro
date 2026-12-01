@@ -163,6 +163,7 @@ async function prepareMethodCall(methodName, {
   payload = {},
   history = [],
   pool = null,
+  collectionRef = null,
 } = {}) {
   const method = getMethod(methodName);
   if (!method) {
@@ -182,6 +183,7 @@ async function prepareMethodCall(methodName, {
       clinicalContext,
       history,
       pool,
+      collectionRef,
     });
   }
 
@@ -335,10 +337,17 @@ async function previewMethod(methodName, {
   payload,
   pool,
   authToken = null,
+  history = [],
 } = {}) {
   const prepared = await prepareMethodCall(methodName, {
     clinicalContext,
     payload,
+    history:
+      Array.isArray(history) && history.length
+        ? history
+        : Array.isArray(payload?.history)
+          ? payload.history
+          : [],
     pool,
   });
   if (!prepared.ok) return prepared;
@@ -350,6 +359,7 @@ async function previewMethod(methodName, {
       clinicalContext,
       pool,
       authToken,
+      history: prepared.payload?.history || history || [],
     });
     return { ok: true, ...prepared, preview };
   }

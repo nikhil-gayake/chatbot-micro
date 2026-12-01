@@ -26,6 +26,8 @@ const INITIAL_CONTEXT_EPOCH = 1;
  * @property {string|null} practiceId
  * @property {string|null} patientId
  * @property {string|null} encounterId
+ * @property {string|null} dateOfService  YYYY-MM-DD from encounters.date_of_service
+ * @property {string|null} encounterLocation
  * @property {number|null} epoch
  */
 
@@ -40,6 +42,8 @@ function createClinicalContext({
   practiceId = null,
   patientId = null,
   encounterId = null,
+  dateOfService = null,
+  encounterLocation = null,
   epoch = null,
 } = {}) {
   return Object.freeze({
@@ -50,8 +54,51 @@ function createClinicalContext({
       patientId == null || patientId === "" ? null : String(patientId),
     encounterId:
       encounterId == null || encounterId === "" ? null : String(encounterId),
+    dateOfService:
+      dateOfService == null || dateOfService === ""
+        ? null
+        : String(dateOfService).slice(0, 10),
+    encounterLocation:
+      encounterLocation == null || encounterLocation === ""
+        ? null
+        : String(encounterLocation),
     epoch: normalizeEpoch(epoch),
   });
+}
+
+/**
+ * Decide which encounterId to authorize for this request.
+ * Never invent / latest-fallback. Client ENCOUNTER bind wins; PATIENT
+ * (or patientId without encounterId) clears sticky session encounter.
+ *
+ * @returns {string|null}
+ */
+function resolveRequestEncounterId({
+  bodyEncounterId = null,
+  bodyContextMode = null,
+  sessionEncounterId = null,
+  requestPatientId = null,
+} = {}) {
+  const mode = String(bodyContextMode || "")
+    .trim()
+    .toUpperCase();
+  const bodyEnc =
+    bodyEncounterId != null && String(bodyEncounterId).trim() !== ""
+      ? String(bodyEncounterId).trim()
+      : null;
+  const sessionEnc =
+    sessionEncounterId != null && String(sessionEncounterId).trim() !== ""
+      ? String(sessionEncounterId).trim()
+      : null;
+  const hasRequestPatient =
+    requestPatientId != null && String(requestPatientId).trim() !== "";
+
+  if (bodyEnc) return bodyEnc;
+  if (mode === "PATIENT") return null;
+  if (mode === "ENCOUNTER") return null; // ENCOUNTER without id is invalid — do not inherit
+  // Patient-bound request that omitted encounterId → clear sticky encounter
+  if (hasRequestPatient) return null;
+  return sessionEnc;
 }
 
 function normalizeEpoch(epoch) {
@@ -124,7 +171,20 @@ function resolvePatientContextTransition({
     hasRequestPatient &&
     String(requestPatientId) !== String(sessionPatientId)
   ) {
-    // Hardening: never treat a patient change as a switch without a matching epoch
+    // First bind onto a patient-free session (NONE/PRACTICE → PATIENT):
+    // allow without client epoch so rounding-list / search selection works
+    // even if the prior sessionId was reused without a cleared epoch.
+    if (sessionPatientId == null || String(sessionPatientId).trim() === "") {
+      return {
+        type: "switch",
+        fromPatientId: null,
+        toPatientId: String(requestPatientId),
+        previousEpoch: currentEpoch,
+        nextEpoch: incrementEpoch(currentEpoch),
+      };
+    }
+
+    // Hardening: patient-to-patient switch requires a matching epoch
     if (requestedClientEpoch == null) {
       return {
         type: "stale",
@@ -234,7 +294,9 @@ async function assertEncounterInPatientPractice(
 
   const [rows] = await pool.execute(
     `
-      SELECT e.id
+      SELECT e.id,
+             e.date_of_service,
+             COALESCE(l.location_name, '') AS location_name
       FROM public.encounters e
       INNER JOIN public.locations l ON l.id = e.location_id
       WHERE e.id = ?
@@ -249,7 +311,53 @@ async function assertEncounterInPatientPractice(
   if (!rows?.[0]?.id) {
     throw new AuthorizationError(404, "Encounter not found");
   }
-  return String(rows[0].id);
+  const dos = rows[0].date_of_service;
+  return {
+    id: String(rows[0].id),
+    dateOfService:
+      dos == null || dos === ""
+        ? null
+        : String(dos).slice(0, 10),
+    location:
+      rows[0].location_name == null || rows[0].location_name === ""
+        ? null
+        : String(rows[0].location_name),
+  };
+}
+
+/**
+ * Resolve patient_id from an encounter that belongs to the practice.
+ * Used when the UI opens chat at encounter level but patientId was dropped
+ * from the request body — never widens outside the authorized practice.
+ *
+ * @returns {Promise<string|null>}
+ */
+async function resolvePatientIdFromPracticeEncounter(
+  pool,
+  encounterId,
+  practiceId,
+) {
+  const eid =
+    encounterId == null || encounterId === "" ? null : String(encounterId);
+  const pid =
+    practiceId == null || practiceId === "" ? null : String(practiceId);
+  if (!eid || !pid) return null;
+
+  const [rows] = await pool.execute(
+    `
+      SELECT e.patient_id
+      FROM public.encounters e
+      INNER JOIN public.locations l ON l.id = e.location_id
+      WHERE e.id = ?
+        AND l.practice_id = ?
+        AND COALESCE(e.is_delete, false) = false
+      LIMIT 1
+    `,
+    [eid, pid],
+  );
+
+  const patientId = rows?.[0]?.patient_id;
+  return patientId == null || patientId === "" ? null : String(patientId);
 }
 
 async function authorizePatientInContext(
@@ -277,13 +385,22 @@ async function authorizePatientInContext(
   );
 
   let trustedEncounterId = null;
+  let trustedDos = null;
+  let trustedLocation = null;
   if (encounterId != null && String(encounterId).trim() !== "") {
-    trustedEncounterId = await assertEncounterInPatientPractice(
+    const trusted = await assertEncounterInPatientPractice(
       pool,
       encounterId,
       patientId,
       practiceContext.practiceId,
     );
+    // Back-compat: older callers may still expect a string id from assert*
+    trustedEncounterId =
+      trusted && typeof trusted === "object" ? trusted.id : String(trusted);
+    trustedDos =
+      trusted && typeof trusted === "object" ? trusted.dateOfService : null;
+    trustedLocation =
+      trusted && typeof trusted === "object" ? trusted.location : null;
   }
 
   return createClinicalContext({
@@ -291,6 +408,8 @@ async function authorizePatientInContext(
     practiceId: practiceContext.practiceId,
     patientId,
     encounterId: trustedEncounterId,
+    dateOfService: trustedDos,
+    encounterLocation: trustedLocation,
     epoch: epoch == null ? practiceContext.epoch : epoch,
   });
 }
@@ -342,10 +461,12 @@ module.exports = {
   readDurableEpoch,
   parseClientEpoch,
   resolvePatientContextTransition,
+  resolveRequestEncounterId,
   buildActorContext,
   buildAuthorizedPracticeContext,
   authorizePatientInContext,
   assertEncounterInPatientPractice,
+  resolvePatientIdFromPracticeEncounter,
   buildPatientClinicalContext,
   hasAuthorizedPatientScope,
   hasAuthorizedPracticeScope,

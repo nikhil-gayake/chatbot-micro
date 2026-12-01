@@ -13,6 +13,8 @@ const {
 } = require("../clinicalContextService");
 const {
   loadAuthorizedEncounter,
+  formatAssigneeDisplayName,
+  assigneePreviewLabel,
 } = require("./encounterSeenAction");
 const {
   resolveEncounterTargetForWrite,
@@ -238,27 +240,102 @@ function signStateFingerprint(encounter) {
   return createHash("sha256").update(parts.join("|")).digest("hex").slice(0, 32);
 }
 
+/**
+ * Resolve patient name/MRN for the encounter's patient, authorized by
+ * practice via encounter→location (patients have no practice_id column).
+ * Display name is "Last, First" for Rounding List consistency.
+ */
 async function loadPatientDisplay(pool, patientId, practiceId) {
   try {
     const [rows] = await pool.execute(
       `
         SELECT
           p.id,
-          TRIM(
-            COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')
-          ) AS patient_name,
+          NULLIF(TRIM(COALESCE(p.last_name, '')), '') AS last_name,
+          NULLIF(TRIM(COALESCE(p.first_name, '')), '') AS first_name,
           p.mrn
         FROM public.patients p
         WHERE p.id = ?
-          AND p.practice_id = ?
+          AND EXISTS (
+            SELECT 1
+            FROM public.encounters e
+            INNER JOIN public.locations l ON l.id = e.location_id
+            WHERE e.patient_id = p.id
+              AND l.practice_id = ?
+              AND COALESCE(e.is_delete, false) = false
+          )
         LIMIT 1
       `,
       [patientId, practiceId],
     );
-    return rows?.[0] || null;
+    const row = rows?.[0];
+    if (!row) return null;
+    const last = String(row.last_name || "").trim();
+    const first = String(row.first_name || "").trim();
+    const patientName =
+      last && first ? `${last}, ${first}` : last || first || null;
+    return {
+      id: row.id,
+      patient_name: patientName,
+      mrn: row.mrn || null,
+      first_name: first || null,
+      last_name: last || null,
+    };
   } catch {
     return null;
   }
+}
+
+/**
+ * Resolve a practice-scoped user display name (signer / provider / seen-by).
+ * Returns null when the id is missing or not resolvable in-practice.
+ */
+async function loadPracticeUserDisplay(pool, userId, practiceId) {
+  if (userId == null || String(userId).trim() === "") return null;
+  if (!practiceId) return null;
+  try {
+    const [rows] = await pool.execute(
+      `
+        SELECT
+          u.id,
+          NULLIF(
+            TRIM(
+              COALESCE(u.first_name, '') || ' ' || COALESCE(u.last_name, '')
+              || CASE
+                WHEN NULLIF(TRIM(COALESCE(u.credential, '')), '') IS NOT NULL
+                THEN ' ' || TRIM(u.credential)
+                ELSE ''
+              END
+            ),
+            ''
+          ) AS display_name,
+          u.credential
+        FROM public.users u
+        WHERE u.id = ?
+          AND EXISTS (
+            SELECT 1
+            FROM public.user_location_access ula
+            INNER JOIN public.locations loc ON loc.id = ula.location_id
+            WHERE ula.user_id = u.id
+              AND loc.practice_id = ?
+          )
+        LIMIT 1
+      `,
+      [String(userId), String(practiceId)],
+    );
+    const row = rows?.[0];
+    if (!row) return null;
+    return formatAssigneeDisplayName({
+      name: row.display_name,
+      credential: row.credential,
+    });
+  } catch {
+    return null;
+  }
+}
+
+function personPreviewLabel(id, displayName) {
+  return assigneePreviewLabel(id, displayName);
 }
 
 function resolveDosForSignApi(encounter) {
@@ -323,10 +400,11 @@ async function assertEncounterEligibleForSign(
 function buildPreviewText({
   encounter,
   patient,
-  clinicalContext,
   dos,
   note,
-  actorId,
+  currentProviderLabel,
+  currentResidentLabel,
+  signingProviderLabel,
 }) {
   const dosDisplay =
     formatDateForDisplay(normalizeDateToYMD(encounter.date_of_service)) ||
@@ -340,28 +418,34 @@ function buildPreviewText({
         ? "false"
         : "—";
 
+  const patientName =
+    String(patient?.patient_name || "").trim() || "Name unavailable";
+  const patientMrn =
+    String(patient?.mrn || encounter.mrn || "").trim() || "—";
+
   return [
     'I can SIGN NOTES for this encounter (Rounding List encounter-level signing).',
     "This sets encounters.is_signed_notes — it does NOT finalize the clinical note,",
     "does NOT change clinical_notes.status / is_finalize, and does NOT insert a NoteEditor signature.",
     "",
-    `Patient: ${patient?.patient_name || "—"} | MRN: ${patient?.mrn || encounter.mrn || "—"}`,
-    `Patient ID: ${clinicalContext.patientId}`,
-    `Encounter ID: ${encounter.id}`,
+    `Patient: ${patientName}`,
+    `MRN: ${patientMrn}`,
     `Date of service: ${dosDisplay}`,
     `Location: ${encounter.location_name || "—"}`,
     `Current is_signed_notes: false → true`,
     `Current visit_status: ${encounter.visit_status || "—"}`,
-    `Current provider_id: ${encounter.provider_id || "(none)"}`,
+    `Current Provider: ${currentProviderLabel}`,
+    `Current Resident: ${currentResidentLabel}`,
+    `Signing Provider: ${signingProviderLabel}`,
     `Clinical note status (informational): ${noteStatus}`,
     `Clinical note is_finalize (informational): ${noteFinalize}`,
     "",
     "Side effects of POST /patients/encounters/signNotes (existing API):",
     "- is_signed_notes → true",
-    `- note_signed_by → ${actorId || "current actor"}`,
+    `- note_signed_by → ${signingProviderLabel}`,
     "- visit_status → Completed",
-    `- provider_id → ${actorId || "current actor"}`,
-    `- seen_by_user_id → ${actorId || "current actor"}`,
+    `- provider_id → ${signingProviderLabel}`,
+    `- seen_by_user_id → ${signingProviderLabel}`,
     "- seen_by_role → DOCTOR",
     "- seen_at → NOW()",
     "- Existing Rounding List audit log is written",
@@ -409,14 +493,40 @@ async function previewSignEncounterNotes(pool, clinicalContext, args = {}) {
     };
   }
 
+  const providerDisplay = formatAssigneeDisplayName({
+    name: encounter.provider_name,
+    credential: encounter.provider_credential,
+  });
+  const residentDisplay = formatAssigneeDisplayName({
+    name: encounter.resident_name,
+    credential: encounter.resident_credential,
+  });
+  const currentProviderLabel = personPreviewLabel(
+    encounter.provider_id,
+    providerDisplay,
+  );
+  const currentResidentLabel = personPreviewLabel(
+    encounter.resident_id,
+    residentDisplay,
+  );
+
+  const actorId = clinicalContext.actorId;
+  const actorDisplay = await loadPracticeUserDisplay(
+    pool,
+    actorId,
+    clinicalContext.practiceId,
+  );
+  const signingProviderLabel = personPreviewLabel(actorId, actorDisplay);
+
   const fingerprint = signStateFingerprint(encounter);
   const previewText = buildPreviewText({
     encounter,
     patient,
-    clinicalContext,
     dos,
     note,
-    actorId: clinicalContext.actorId,
+    currentProviderLabel,
+    currentResidentLabel,
+    signingProviderLabel,
   });
 
   const payload = {
@@ -431,6 +541,7 @@ async function previewSignEncounterNotes(pool, clinicalContext, args = {}) {
     previousIsSignedNotes: false,
     previousVisitStatus: encounter.visit_status || null,
     previousProviderId: encounter.provider_id || null,
+    previousResidentId: encounter.resident_id || null,
   };
 
   logInfo("signEncounterNotes.preview", {
@@ -443,6 +554,11 @@ async function previewSignEncounterNotes(pool, clinicalContext, args = {}) {
     noop: false,
     encounterId: String(encounter.id),
     previewText,
+    currentProviderName: currentProviderLabel,
+    currentResidentName: currentResidentLabel,
+    signingProviderName: signingProviderLabel,
+    patientName: patient?.patient_name || null,
+    patientMrn: patient?.mrn || null,
     payload,
   };
 }

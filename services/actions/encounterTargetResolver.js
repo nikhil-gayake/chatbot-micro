@@ -79,12 +79,54 @@ function resolveEncounterTarget({
   history = [],
   clinicalContext = null,
   encounters = [],
+  collectionRef = null,
+  preferNamedWorklist = true,
 } = {}) {
   const text = String(prompt || "");
 
   const promptUuids = extractUuids(text);
   if (promptUuids.length) {
     return { encounterId: promptUuids[0], reason: "explicit_uuid" };
+  }
+
+  // Named patient from current worklist beats sticky context / date heuristics
+  if (preferNamedWorklist) {
+    try {
+      const {
+        resolveNamedWorklistTarget,
+      } = require("./namedWorklistTargetResolver");
+      const named = resolveNamedWorklistTarget({
+        prompt: text,
+        history,
+        collectionRef,
+        clinicalContext,
+      });
+      if (named.status === "worklist_unique" && named.encounterId) {
+        return {
+          encounterId: String(named.encounterId),
+          patientId: named.patientId || null,
+          reason: "named_worklist_patient",
+        };
+      }
+      if (named.status === "worklist_ambiguous") {
+        return {
+          encounterId: null,
+          reason: "named_worklist_ambiguous",
+          matches: named.matches || [],
+        };
+      }
+      if (named.status === "not_in_worklist") {
+        // Explicit name that is not in the worklist — do not fall through to
+        // sticky Matthew Clark encounter.
+        return {
+          encounterId: null,
+          reason: "named_patient_not_in_worklist",
+          extracted: named.extracted || null,
+        };
+      }
+    } catch {
+      /* keep legacy resolution */
+    }
   }
 
   const promptDates = extractDates(text);
@@ -139,11 +181,25 @@ function resolveEncounterTarget({
     }
   }
 
-  if (clinicalContext?.encounterId) {
+  // Sticky context only when the prompt does not name a different patient
+  let namedConflicts = false;
+  try {
+    const {
+      namedPatientConflictsWithContext,
+    } = require("./namedWorklistTargetResolver");
+    namedConflicts = namedPatientConflictsWithContext(text, clinicalContext);
+  } catch {
+    namedConflicts = false;
+  }
+
+  if (clinicalContext?.encounterId && !namedConflicts) {
     return {
       encounterId: String(clinicalContext.encounterId),
       reason: "context_encounter",
     };
+  }
+  if (namedConflicts) {
+    return { encounterId: null, reason: "named_conflicts_sticky_context" };
   }
 
   const listed = encounterIdsFromHistory(history);
@@ -214,7 +270,11 @@ function resolveEncounterTarget({
   }
 
   // Patient has exactly one encounter in scope — use it (no "which one?" ask)
-  if (encounters.length === 1 && encounters[0]?.encounterId) {
+  if (
+    !namedConflicts &&
+    encounters.length === 1 &&
+    encounters[0]?.encounterId
+  ) {
     return {
       encounterId: encounters[0].encounterId,
       reason: "sole_patient_encounter",
@@ -229,12 +289,14 @@ function resolveEncounterTarget({
         .flatMap((m) => extractUuids(m?.content || "")),
     ),
   ];
-  if (historyUuids.length === 1) {
+  if (!namedConflicts && historyUuids.length === 1) {
     return { encounterId: historyUuids[0], reason: "single_chat_uuid" };
   }
 
   // Default: most recent encounter for short follow-ups / summarize latest
+  // Never use when the prompt explicitly names a patient.
   if (
+    !namedConflicts &&
     encounters[0]?.encounterId &&
     (/\b(it|this|that|the)\b/i.test(text) ||
       /\b(encounter|visit)\b/i.test(text) ||

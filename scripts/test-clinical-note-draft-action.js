@@ -384,12 +384,19 @@ async function main() {
     detectSummarizeStickyIntent(generateSavePrompt) == null,
   );
 
-  // 3 prepare-only does not match save
+  // 3 prepare + named note type IS create/draft; bare prepare without note is not
   pass(
-    "3 prepare-only is not save intent",
-    detectSaveClinicalNoteDraftIntent(
-      "Prepare a progress note for this patient",
-    ) == null,
+    "3 prepare progress/IMC note is draft intent; bare prepare is not",
+    Boolean(
+      detectSaveClinicalNoteDraftIntent(
+        "Prepare a progress note for this patient",
+      ),
+    ) &&
+      Boolean(
+        detectSaveClinicalNoteDraftIntent("Prepare an IMC consultation note"),
+      ) &&
+      detectSaveClinicalNoteDraftIntent("Prepare the patient for PT evaluation") ==
+        null,
   );
 
   // 4 facts extraction

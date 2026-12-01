@@ -227,8 +227,62 @@ function makePool(seed = {}) {
 
       if (text.includes("FROM public.patients")) {
         if (String(params[0]) === patientA && String(params[1]) === practiceA) {
-          return [[{ id: patientA, patient_name: "Ann Alpha", mrn: "MRN-A" }]];
+          return [
+            [
+              {
+                id: patientA,
+                first_name: "Ann",
+                last_name: "Alpha",
+                mrn: "MRN-A",
+              },
+            ],
+          ];
         }
+        if (String(params[0]) === patientB) {
+          // Cross-practice patient must not resolve for practice A
+          return [[]];
+        }
+        return [[]];
+      }
+
+      if (text.includes("FROM public.users u") && text.includes("ula.user_id")) {
+        const uid = String(params[0] || "");
+        const practice = String(params[1] || "");
+        if (practice !== practiceA) return [[]];
+        if (uid === actorId) {
+          return [
+            [
+              {
+                id: actorId,
+                display_name: "Mike Tyson M.D",
+                credential: "M.D",
+              },
+            ],
+          ];
+        }
+        if (uid === "55555555-5555-4555-8555-555555555555") {
+          return [
+            [
+              {
+                id: uid,
+                display_name: "John Smith MD",
+                credential: "MD",
+              },
+            ],
+          ];
+        }
+        if (uid === "77777777-7777-4777-8777-777777777777") {
+          return [
+            [
+              {
+                id: uid,
+                display_name: "Ashley Martin",
+                credential: null,
+              },
+            ],
+          ];
+        }
+        // Orphan / unresolved user id
         return [[]];
       }
 
@@ -439,7 +493,14 @@ async function main() {
       /seen_by_role → DOCTOR/i.test(preview.previewText) &&
       /is_signed_notes → true/i.test(preview.previewText) &&
       /NOT finalize the clinical note/i.test(preview.previewText) &&
-      /NOT insert a NoteEditor signature/i.test(preview.previewText),
+      /NOT insert a NoteEditor signature/i.test(preview.previewText) &&
+      /Patient: Alpha, Ann/i.test(preview.previewText) &&
+      /MRN: MRN-A/i.test(preview.previewText) &&
+      /Current Provider: Not assigned/i.test(preview.previewText) &&
+      /Current Resident: Not assigned/i.test(preview.previewText) &&
+      /Signing Provider: Mike Tyson M\.D/i.test(preview.previewText) &&
+      /note_signed_by → Mike Tyson M\.D/i.test(preview.previewText) &&
+      !new RegExp(actorId, "i").test(preview.previewText),
   );
 
   const committed = await commitSignEncounterNotesLocal(pool, clinical, {
@@ -1080,6 +1141,165 @@ async function main() {
         "Please select a patient first, or include the patient's name",
       ),
   );
+
+  // ── Display-only: patient / provider / resident / signer names ─────────
+  const providerAssignedId = "55555555-5555-4555-8555-555555555555";
+  const residentAssignedId = "77777777-7777-4777-8777-777777777777";
+  const orphanProviderId = "99999999-9999-4999-8999-999999999999";
+
+  {
+    const poolAll = makePool({
+      sourceOverrides: {
+        provider_id: providerAssignedId,
+        resident_id: residentAssignedId,
+        provider_name: "John Smith MD",
+        resident_name: "Ashley Martin",
+      },
+    });
+    const prev = await previewSignEncounterNotes(poolAll, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "51 display: patient + provider + resident all assigned",
+      /Patient: Alpha, Ann/i.test(prev.previewText) &&
+        /MRN: MRN-A/i.test(prev.previewText) &&
+        /Current Provider: John Smith MD/i.test(prev.previewText) &&
+        /Current Resident: Ashley Martin/i.test(prev.previewText) &&
+        /Signing Provider: Mike Tyson M\.D/i.test(prev.previewText) &&
+        !new RegExp(providerAssignedId, "i").test(prev.previewText) &&
+        !new RegExp(residentAssignedId, "i").test(prev.previewText),
+      prev.previewText?.slice(0, 280),
+    );
+  }
+
+  {
+    const poolNoRes = makePool({
+      sourceOverrides: {
+        provider_id: providerAssignedId,
+        resident_id: null,
+        provider_name: "John Smith MD",
+        resident_name: null,
+      },
+    });
+    const prev = await previewSignEncounterNotes(poolNoRes, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "52 display: provider assigned, resident null → Not assigned",
+      /Current Provider: John Smith MD/i.test(prev.previewText) &&
+        /Current Resident: Not assigned/i.test(prev.previewText),
+    );
+  }
+
+  {
+    const poolNone = makePool({
+      sourceOverrides: {
+        provider_id: null,
+        resident_id: null,
+        provider_name: null,
+        resident_name: null,
+      },
+    });
+    const prev = await previewSignEncounterNotes(poolNone, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "53 display: provider+resident null → Not assigned",
+      /Current Provider: Not assigned/i.test(prev.previewText) &&
+        /Current Resident: Not assigned/i.test(prev.previewText),
+    );
+  }
+
+  {
+    const poolOrphan = makePool({
+      sourceOverrides: {
+        provider_id: orphanProviderId,
+        resident_id: null,
+        provider_name: null,
+        resident_name: null,
+      },
+    });
+    const prev = await previewSignEncounterNotes(poolOrphan, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "54 display: unresolved provider id → Name unavailable (no raw UUID)",
+      /Current Provider: Name unavailable/i.test(prev.previewText) &&
+        !new RegExp(orphanProviderId, "i").test(prev.previewText),
+    );
+  }
+
+  {
+    const poolDiff = makePool({
+      sourceOverrides: {
+        provider_id: providerAssignedId,
+        resident_id: null,
+        provider_name: "John Smith MD",
+        resident_name: null,
+      },
+    });
+    const prev = await previewSignEncounterNotes(poolDiff, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "55 display: signing provider differs from current provider",
+      /Current Provider: John Smith MD/i.test(prev.previewText) &&
+        /Signing Provider: Mike Tyson M\.D/i.test(prev.previewText) &&
+        /note_signed_by → Mike Tyson M\.D/i.test(prev.previewText) &&
+        /provider_id → Mike Tyson M\.D/i.test(prev.previewText) &&
+        /seen_by_user_id → Mike Tyson M\.D/i.test(prev.previewText),
+      prev.previewText?.slice(0, 320),
+    );
+  }
+
+  {
+    const poolX = makePool();
+    // Force patient lookup for patientB against practice A → empty
+    const origExecute = poolX.execute.bind(poolX);
+    poolX.execute = async (sql, params = []) => {
+      const text = String(sql);
+      if (text.includes("FROM public.patients")) {
+        return [[]];
+      }
+      return origExecute(sql, params);
+    };
+    // Still need a valid encounter — use clinical with patientA encounter but empty patient row
+    const prev = await previewSignEncounterNotes(poolX, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "56 display: patient record missing → Name unavailable (not blank dash-only line)",
+      /Patient: Name unavailable/i.test(prev.previewText) &&
+        /MRN:/i.test(prev.previewText),
+      prev.previewText?.slice(0, 200),
+    );
+  }
+
+  {
+    const poolCancel = makePool({
+      sourceOverrides: {
+        provider_id: providerAssignedId,
+        provider_name: "John Smith MD",
+      },
+    });
+    const prev = await previewSignEncounterNotes(poolCancel, clinical, {
+      encounterId,
+      authToken,
+    });
+    pass(
+      "57 cancel preserves no write after named preview",
+      prev.ok &&
+        !prev.noop &&
+        poolCancel.apiCalls().length === 0 &&
+        poolCancel.encounters.get(encounterId).is_signed_notes === false,
+    );
+  }
 
   const failed = results.filter((r) => !r.ok);
   console.log("\n── Summary ──");

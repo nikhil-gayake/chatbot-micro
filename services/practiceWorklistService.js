@@ -1670,6 +1670,7 @@ function buildCollectionRef({
   total,
   practiceId,
   contextEpoch = null,
+  items = null,
 }) {
   const createdAt = new Date();
   const ids = (encounterIds || []).map(String).filter(Boolean);
@@ -1685,6 +1686,20 @@ function buildCollectionRef({
   };
   if (contextEpoch != null) {
     ref.contextEpoch = Number(contextEpoch);
+  }
+  // Identity rows for named actions ("mark Jennifer Robinson as seen")
+  if (Array.isArray(items) && items.length) {
+    ref.items = items
+      .map((row) => ({
+        encounterId:
+          row?.encounterId == null ? null : String(row.encounterId),
+        patientId: row?.patientId == null ? null : String(row.patientId),
+        patientName: row?.patientName || null,
+        mrn: row?.mrn == null ? null : String(row.mrn),
+        dateOfService: row?.dateOfService || null,
+        visitStatus: row?.visitStatus || null,
+      }))
+      .filter((r) => r.encounterId);
   }
   return ref;
 }
@@ -1960,6 +1975,7 @@ async function getPracticeEncounterWorklist(
       total,
       practiceId: clinicalContext.practiceId,
       contextEpoch: clinicalContext.epoch,
+      items: rows,
     }),
     message: formatWorklistMessage({
       total,

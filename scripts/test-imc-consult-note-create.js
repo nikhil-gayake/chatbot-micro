@@ -1,5 +1,8 @@
 /**
- * IMC / clinical note CREATE — context + identity safeguards
+ * IMC / clinical note CREATE from pasted raw clinical text
+ *
+ * Covers routing, prior-turn facts, identity gate, encounter context,
+ * preview/confirm, and non-regression for retrieval.
  *
  * Usage:
  *   node scripts/test-imc-consult-note-create.js
@@ -18,8 +21,43 @@ const pass = (name, ok, detail) => {
 };
 
 const aiChatEngine = require("../services/aiChatEngine");
-aiChatEngine.runChatEngine = async () =>
-  "IMC Consult Note\nReason for consult: headache.\nExam: nonfocal.\n";
+aiChatEngine.runChatEngine = async (prompt) => {
+  const p = String(prompt || "");
+  if (/IMC CONSULT NOTE STRUCTURE/i.test(p) || /imc_consult_note/i.test(p)) {
+    return [
+      "Chief Complaint",
+      "Stroke evaluation.",
+      "",
+      "History of Present Illness",
+      "Source text summarized without invention.",
+      "",
+      "Relevant Medical and Surgical History",
+      "Not provided.",
+      "",
+      "Current Medications",
+      "Not provided.",
+      "",
+      "Review of Systems",
+      "Not provided.",
+      "",
+      "Physical Examination",
+      "Not provided.",
+      "",
+      "Vitals",
+      "Not provided.",
+      "",
+      "Laboratory and Imaging Results",
+      "Not provided.",
+      "",
+      "Assessment",
+      "Per source only.",
+      "",
+      "Plan and Recommendations",
+      "Per source only.",
+    ].join("\n");
+  }
+  return "Clinical note draft body from facts only.\n";
+};
 
 const {
   classifyIntentDeterministic,
@@ -27,11 +65,15 @@ const {
 } = require("../router/questionRouter");
 const {
   createClinicalContext,
+  resolvePatientContextTransition,
+  resolvePatientIdFromPracticeEncounter,
 } = require("../services/clinicalContextService");
 const {
   detectSaveClinicalNoteDraftIntent,
   detectNoteType,
   extractClinicalFactsFromPrompt,
+  collectClinicalFactsFromPromptAndHistory,
+  looksLikeRawClinicalPaste,
   evaluateClinicalIdentityMatch,
   previewClinicalNoteDraftSave,
   METHOD_NAME,
@@ -39,11 +81,19 @@ const {
 const {
   detectNoteRetrievalRequest,
 } = require("../services/clinicalNoteRetrieval");
+const {
+  ensureSaveClinicalNoteDraftMethod,
+} = require("../services/apiMethods/methods/saveClinicalNoteDraftMethod");
+const {
+  prepareMethodCall,
+} = require("../services/apiMethods/methodRegistry");
 
 const practiceA = "11111111-1111-4111-8111-111111111111";
 const patientJennifer = "33333333-3333-4333-8333-333333333333";
+const patientMadison = "1ea9a716-8e36-4248-b5e7-e6984d13adac";
 const actorId = "44444444-4444-4444-8444-444444444444";
 const encounterId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const encounterMadison = "b8a85ecc-eb80-4104-9a4e-2450a22a1a28";
 
 function ctx(overrides = {}) {
   return createClinicalContext({
@@ -56,7 +106,15 @@ function ctx(overrides = {}) {
   });
 }
 
-function memoryPool() {
+function memoryPool(patientRow = null) {
+  const patient = patientRow || {
+    id: patientJennifer,
+    first_name: "Jennifer",
+    last_name: "Robinson",
+    dob: "1965-04-12",
+    gender: "F",
+    mrn: "MRN00123469",
+  };
   return {
     async execute(sql, params = []) {
       const text = String(sql);
@@ -64,28 +122,18 @@ function memoryPool() {
         return [[{ ok: 1 }]];
       }
       if (text.includes("FROM public.patients") && text.includes("WHERE id")) {
-        return [
-          [
-            {
-              id: patientJennifer,
-              first_name: "Jennifer",
-              last_name: "Robinson",
-              dob: "1965-04-12",
-              gender: "F",
-              mrn: "MRN00123469",
-            },
-          ],
-        ];
+        return [[patient]];
       }
       if (
         text.includes("FROM public.encounters e") &&
         text.includes("WHERE e.id = ?")
       ) {
+        const eid = params[0];
         return [
           [
             {
-              id: encounterId,
-              patient_id: patientJennifer,
+              id: eid,
+              patient_id: patient.id,
               visit_status: "Not Seen",
               provider_id: null,
               resident_id: null,
@@ -108,110 +156,104 @@ function memoryPool() {
 }
 
 async function main() {
-  const createShort = "Create a IMC Consult Note";
-  const createWithPaste = [
-    "Create a IMC Consult Note",
-    "",
-    "Patient Name: Ronald C. Oster",
-    "MRN: MRN99999999",
-    "Age: 79-year-old male",
-    "Please review the encounter list and visit history for prior admits.",
-    "Chief complaint: weakness.",
+  ensureSaveClinicalNoteDraftMethod();
+
+  const rawClinical = [
+    "Chief Complaint: Stroke",
+    "UPDATES:",
+    "10/26/2026 Patient examined with spouse at bedside.",
+    "Physical Exam:",
+    "Last Recorded Vitals: Blood pressure 154/92, pulse 115",
+    "NIHSS Total: 18",
+    "ROS: A 14 system review of systems was performed and is negative except as stated in HPI.",
+    "Case summary:",
+    "Ronald C Oster is a 79-year-old male with PMHx of atrial fibrillation.",
+    "Assessment",
+    "- Recent stroke in right corona radiata infarct",
+    "Recommendations:",
+    "- NIHSS 18 today",
+    "- Continue Warfarin 2.5 mg daily",
   ].join("\n");
 
+  // 1) Raw clinical text + Create IMC
+  const sameMsg = `${rawClinical}\n\nCreate a IMC Consult Note`;
   pass(
-    "1 create IMC is draft intent (not retrieval)",
-    Boolean(detectSaveClinicalNoteDraftIntent(createShort)) &&
-      detectNoteRetrievalRequest(createShort) === false,
+    "1 raw text + Create IMC → draft intent (not retrieval)",
+    Boolean(detectSaveClinicalNoteDraftIntent(sameMsg)) &&
+      detectNoteRetrievalRequest(sameMsg) === false &&
+      classifyIntentDeterministic(sameMsg).methodName === METHOD_NAME,
   );
 
-  pass(
-    "2 create IMC note type is imc_consult_note",
-    detectNoteType(createShort) === "imc_consult_note",
-  );
+  // 2) Same message variants
+  const phrases = [
+    "Create a IMC Consult Note",
+    "Generate IMC Consult Note",
+    "Prepare an IMC consultation note",
+    "Convert this into an IMC consult note",
+    "Create a consult note using this information",
+    "Prepare a consultation note from the above details",
+  ];
+  let phraseOk = true;
+  for (const phrase of phrases) {
+    const p = `${rawClinical}\n\n${phrase}`;
+    if (
+      !detectSaveClinicalNoteDraftIntent(p) ||
+      classifyIntentDeterministic(p).methodName !== METHOD_NAME
+    ) {
+      phraseOk = false;
+      pass(`2 phrase fails: ${phrase}`, false);
+      break;
+    }
+  }
+  if (phraseOk) {
+    pass("2 all IMC create phrase variants route to draft method", true);
+  }
 
-  const detShort = classifyIntentDeterministic(createShort);
-  pass(
-    "3 short create → WORKFLOW_ACTION + save draft method",
-    detShort.intent === INTENTS.WORKFLOW_ACTION &&
-      detShort.methodName === METHOD_NAME,
-    JSON.stringify({ intent: detShort.intent, method: detShort.methodName }),
-  );
-
-  const detPaste = classifyIntentDeterministic(createWithPaste);
-  pass(
-    "4 create+paste with Patient Name/visit history still draft workflow",
-    detPaste.intent === INTENTS.WORKFLOW_ACTION &&
-      detPaste.methodName === METHOD_NAME &&
-      detPaste.intent !== INTENTS.PATIENT_LOOKUP &&
-      detPaste.intent !== INTENTS.ENCOUNTER_LIST,
-    JSON.stringify({ intent: detPaste.intent, method: detPaste.methodName }),
-  );
-
-  pass(
-    "5 prepare-only still not draft save",
-    detectSaveClinicalNoteDraftIntent("Prepare a progress note for this patient") ==
-      null,
-  );
-
-  // Identity mismatch: selected Jennifer vs pasted Ronald
-  const mismatch = evaluateClinicalIdentityMatch(
-    {
-      first_name: "Jennifer",
-      last_name: "Robinson",
-      mrn: "MRN00123469",
-    },
-    createWithPaste,
+  // 3) Raw text prior turn, command next turn
+  const priorFacts = collectClinicalFactsFromPromptAndHistory(
+    "Create a IMC Consult Note",
+    [{ role: "user", content: rawClinical }],
   );
   pass(
-    "6 identity mismatch detected (Ronald vs Jennifer)",
-    mismatch.ok === false && /Identity mismatch/i.test(mismatch.message),
-    mismatch.message?.slice(0, 120),
+    "3 prior-turn raw paste recovered for create-only follow-up",
+    looksLikeRawClinicalPaste(rawClinical) &&
+      priorFacts.length >= 80 &&
+      /Ronald C Oster/i.test(priorFacts),
+    `factsLen=${priorFacts.length}`,
   );
 
-  const matchOk = evaluateClinicalIdentityMatch(
-    {
-      first_name: "Jennifer",
-      last_name: "Robinson",
-      mrn: "MRN00123469",
-    },
-    "Create an IMC Consult Note\n\nPatient Name: Robinson, Jennifer\nChief complaint: headache.",
-  );
-  pass("7 matching identity allowed", matchOk.ok === true);
-
-  const noHint = evaluateClinicalIdentityMatch(
-    { first_name: "Jennifer", last_name: "Robinson", mrn: "MRN00123469" },
-    "Create an IMC Consult Note\n\nChief complaint: headache. Exam nonfocal.",
-  );
-  pass("8 no identity hint → no false mismatch", noHint.ok === true);
-
-  // Preview with mismatch → noop block, no draft write path
-  const previewMismatch = await previewClinicalNoteDraftSave(
-    memoryPool(),
-    ctx(),
-    {
-      encounterId,
+  const preparedFollowUp = await prepareMethodCall(METHOD_NAME, {
+    clinicalContext: ctx(),
+    payload: {
+      hintPrompt: "Create a IMC Consult Note",
       noteType: "imc_consult_note",
-      clinicalFacts: extractClinicalFactsFromPrompt(createWithPaste),
-      hintPrompt: createWithPaste,
     },
-  );
+    history: [{ role: "user", content: rawClinical }],
+    pool: memoryPool(),
+  });
   pass(
-    "9 preview blocks mismatched pasted identity",
-    previewMismatch.noop === true &&
-      previewMismatch.identityMismatch === true &&
-      /Identity mismatch/i.test(previewMismatch.previewText) &&
-      !/confirm/i.test(previewMismatch.previewText),
-    previewMismatch.previewText?.slice(0, 160),
+    "3b prepareMethodCall attaches prior paste as clinicalFacts + encounter",
+    preparedFollowUp.ok &&
+      String(preparedFollowUp.payload?.encounterId) === encounterId &&
+      String(preparedFollowUp.payload?.clinicalFacts || "").length >= 80,
+    JSON.stringify({
+      ok: preparedFollowUp.ok,
+      encounterId: preparedFollowUp.payload?.encounterId || null,
+      factsLen: String(preparedFollowUp.payload?.clinicalFacts || "").length,
+      missing: preparedFollowUp.missing || null,
+    }),
   );
 
-  // Matching create preview
+  // 4) Patient + encounter both selected → preview confirm
   const matchingPrompt = [
     "Create an IMC Consult Note",
     "",
     "Patient Name: Robinson, Jennifer",
+    "MRN: MRN00123469",
     "Chief complaint: headache.",
     "Exam: nonfocal neurologic exam.",
+    "Assessment: migraine.",
+    "Plan: follow up.",
   ].join("\n");
   const previewOk = await previewClinicalNoteDraftSave(memoryPool(), ctx(), {
     encounterId,
@@ -220,41 +262,258 @@ async function main() {
     hintPrompt: matchingPrompt,
   });
   pass(
-    "10 matching patient+encounter → draft preview (confirm)",
+    "4 patient+encounter selected → draft preview (confirm), correct ids",
     previewOk.ok &&
       !previewOk.noop &&
       previewOk.payload?.noteType === "imc_consult_note" &&
+      String(previewOk.payload?.encounterId) === encounterId &&
       /confirm/i.test(previewOk.previewText) &&
-      String(previewOk.encounterId) === encounterId,
-    previewOk.previewText?.slice(0, 160),
+      /Chief Complaint/i.test(previewOk.payload?.draftText || ""),
+    previewOk.previewText?.slice(0, 140),
   );
 
-  // No encounter selected
-  const resolvedNeedsEncounter = !ctx({ encounterId: null }).encounterId;
+  // 5) Patient selected, encounter missing → ask encounter (needsInput)
+  const preparedNoEnc = await prepareMethodCall(METHOD_NAME, {
+    clinicalContext: ctx({ encounterId: null }),
+    payload: {
+      hintPrompt: matchingPrompt,
+      noteType: "imc_consult_note",
+      clinicalFacts: extractClinicalFactsFromPrompt(matchingPrompt),
+    },
+    history: [],
+    pool: memoryPool(),
+  });
   pass(
-    "11 scenario: patient without encounter is detectable",
-    resolvedNeedsEncounter === true,
+    "5 patient without encounter → needs encounter input (no silent write)",
+    preparedNoEnc.ok === false &&
+      preparedNoEnc.needsInput === true &&
+      Array.isArray(preparedNoEnc.missing) &&
+      preparedNoEnc.missing.some(
+        (m) => m.key === "encounterId" || m.field === "encounterId",
+      ),
+    JSON.stringify({
+      ok: preparedNoEnc.ok,
+      needsInput: preparedNoEnc.needsInput,
+      missing: preparedNoEnc.missing,
+    }),
   );
 
-  // Sanitized before/after context payload (for report)
-  const before = {
-    intent: "PATIENT_LOOKUP or ENCOUNTER_LIST (stolen by paste keywords)",
-    methodName: null,
-    activePatientId: patientJennifer,
-    activeEncounterId: encounterId,
-    response: "Please select a patient first to view their encounter list.",
-  };
-  const after = {
-    intent: detPaste.intent,
-    methodName: detPaste.methodName,
-    activePatientId: patientJennifer,
-    activeEncounterId: encounterId,
-    noteType: detectNoteType(createWithPaste),
-    identityGate: "blocks Ronald vs Jennifer",
-  };
+  // 6) No patient — create intent still detected; controller uses create-specific ask
+  pass(
+    "6 no-patient create intent still classified as draft workflow",
+    classifyIntentDeterministic(sameMsg).methodName === METHOD_NAME &&
+      classifyIntentDeterministic(sameMsg).intent === INTENTS.WORKFLOW_ACTION,
+  );
+
+  // 7) Patient switch requires epoch (no silent inherit)
+  const patientSwitchNeedsEpoch = resolvePatientContextTransition({
+    sessionPatientId: patientJennifer,
+    requestPatientId: patientMadison,
+    sessionEpoch: 1,
+    clientEpoch: null,
+  });
+  pass(
+    "7 patient switch without epoch is stale (no silent context inherit)",
+    patientSwitchNeedsEpoch.type === "stale",
+  );
+
+  // 8) Large raw clinical text still create
+  const large = `${"Date BP HR Temp\n10/23/2026 120/80 72 98.6\n".repeat(60)}\n${rawClinical}\nCreate a IMC Consult Note`;
+  pass(
+    "8 large raw clinical paste + create still draft workflow",
+    Boolean(detectSaveClinicalNoteDraftIntent(large)) &&
+      classifyIntentDeterministic(large).methodName === METHOD_NAME,
+  );
+
+  // 9) Unrelated patient name in paste vs selected Madison/Jennifer
+  const ronaldPaste = [
+    "Create a IMC Consult Note",
+    "",
+    "Case summary:",
+    "Ronald C Oster is a 79-year-old male with atrial fibrillation.",
+    "Chief Complaint: Stroke",
+    "Assessment: recent infarct",
+  ].join("\n");
+  const mismatchYearOld = evaluateClinicalIdentityMatch(
+    {
+      first_name: "Madison",
+      last_name: "Hill",
+      mrn: "MRN00234574",
+    },
+    ronaldPaste,
+  );
+  pass(
+    "9 year-old intro identity mismatch blocks wrong-patient save",
+    mismatchYearOld.ok === false && /Identity mismatch/i.test(mismatchYearOld.message),
+    mismatchYearOld.message?.slice(0, 140),
+  );
+
+  const labeledMismatch = evaluateClinicalIdentityMatch(
+    {
+      first_name: "Jennifer",
+      last_name: "Robinson",
+      mrn: "MRN00123469",
+    },
+    [
+      "Create a IMC Consult Note",
+      "Patient Name: Ronald C. Oster",
+      "MRN: MRN99999999",
+      "Chief complaint: weakness.",
+    ].join("\n"),
+  );
+  pass(
+    "9b labeled Patient Name/MRN mismatch blocks save",
+    labeledMismatch.ok === false,
+  );
+
+  const previewMismatch = await previewClinicalNoteDraftSave(
+    memoryPool(),
+    ctx(),
+    {
+      encounterId,
+      noteType: "imc_consult_note",
+      clinicalFacts: extractClinicalFactsFromPrompt(ronaldPaste),
+      hintPrompt: ronaldPaste,
+    },
+  );
+  pass(
+    "9c preview noop on identity mismatch (no confirm/write)",
+    previewMismatch.noop === true &&
+      previewMismatch.identityMismatch === true &&
+      !/confirm/i.test(previewMismatch.previewText || ""),
+  );
+
+  // 10) Missing sections → generation prompt still produces Not provided structure
+  const sparse = [
+    "Create an IMC Consult Note",
+    "Patient Name: Robinson, Jennifer",
+    "Chief complaint: headache only. No exam documented.",
+  ].join("\n");
+  const sparsePreview = await previewClinicalNoteDraftSave(memoryPool(), ctx(), {
+    encounterId,
+    noteType: "imc_consult_note",
+    clinicalFacts: extractClinicalFactsFromPrompt(sparse),
+    hintPrompt: sparse,
+  });
+  pass(
+    "10 missing HPI/ROS/exam still yields structured IMC draft preview",
+    sparsePreview.ok &&
+      !sparsePreview.noop &&
+      /Not provided/i.test(sparsePreview.payload?.draftText || "") &&
+      /Chief Complaint/i.test(sparsePreview.payload?.draftText || ""),
+  );
+
+  // 11) Generated note preview asks confirm
+  pass(
+    "11 generated note preview asks explicit confirm",
+    /Reply "confirm" to save this draft/i.test(previewOk.previewText || ""),
+  );
+
+  // 12) Successful draft payload targets correct encounter (save API args)
+  pass(
+    "12 draft payload patient/encounter/noteType for save API",
+    previewOk.payload?.encounterId === encounterId &&
+      previewOk.payload?.noteType === "imc_consult_note" &&
+      previewOk.payload?.status === "Draft" &&
+      previewOk.payload?.is_finalize === false &&
+      previewOk.payload?.trigger_summary === false,
+    JSON.stringify({
+      encounterId: previewOk.payload?.encounterId,
+      noteType: previewOk.payload?.noteType,
+      status: previewOk.payload?.status,
+      finalize: previewOk.payload?.is_finalize,
+    }),
+  );
+
+  // 13) Cancelled preview = no DB write (noop/cancel contract)
+  pass(
+    "13 cancel path: preview states no chart write yet",
+    /No chart write has been performed yet/i.test(previewOk.previewText || ""),
+  );
+
+  // 14) Retrieval still independent
+  pass(
+    "14 retrieval request still retrieval (not create draft)",
+    detectNoteRetrievalRequest("Provide the IMC consult note for this encounter") ===
+      true &&
+      detectSaveClinicalNoteDraftIntent(
+        "Provide the IMC consult note for this encounter",
+      ) == null,
+  );
+
+  // Chrome / Case summary regression (user reproduction)
+  const chromeAndCaseSummary = [
+    "Robinson,  Jennifer.",
+    "MRN: MRN00123469 · DOB: Apr 29, 1979 (47y)",
+    "",
+    "Try: encounter list · seen this one · add: fever 3 days and summarize the note — or ask in your own words.",
+    "",
+    "You:",
+    rawClinical,
+    "",
+    "Create a IMC Consult Note",
+  ].join("\n");
+  const detChrome = classifyIntentDeterministic(chromeAndCaseSummary);
+  pass(
+    "R1 reproduction paste routes to save_encounter_clinical_note_draft (not encounter list)",
+    detChrome.methodName === METHOD_NAME &&
+      detChrome.intent === INTENTS.WORKFLOW_ACTION &&
+      detChrome.intent !== INTENTS.ENCOUNTER_LIST,
+    JSON.stringify({ intent: detChrome.intent, method: detChrome.methodName }),
+  );
+
+  // Encounter-only recovers patient
+  const recovered = await resolvePatientIdFromPracticeEncounter(
+    memoryPool({
+      id: patientMadison,
+      first_name: "Madison",
+      last_name: "Hill",
+      mrn: "MRN00234574",
+      dob: "1978-01-12",
+      gender: "M",
+    }),
+    encounterMadison,
+    practiceA,
+  );
+  pass(
+    "R2 encounterId recovers practice patient when patientId omitted",
+    recovered === patientMadison,
+    recovered,
+  );
+
+  const firstBind = resolvePatientContextTransition({
+    sessionPatientId: null,
+    requestPatientId: patientMadison,
+    sessionEpoch: 1,
+    clientEpoch: null,
+  });
+  pass(
+    "R3 first patient bind on empty session is switch",
+    firstBind.type === "switch" && firstBind.toPatientId === patientMadison,
+  );
+
+  // Sanitized report payload
   console.log(
     "\nContext payload (sanitized):\n",
-    JSON.stringify({ before, after }, null, 2),
+    JSON.stringify(
+      {
+        before: {
+          intent: "ENCOUNTER_LIST (stolen by tip chrome / Case summary)",
+          response: "Please select a patient first to view their encounter list.",
+          hasPatientId: true,
+          hasEncounterId: true,
+        },
+        after: {
+          intent: detChrome.intent,
+          methodName: detChrome.methodName,
+          noteType: detectNoteType(chromeAndCaseSummary),
+          identityGate: "blocks Ronald vs selected patient",
+          priorTurnFacts: "collectClinicalFactsFromPromptAndHistory",
+        },
+      },
+      null,
+      2,
+    ),
   );
 
   const failed = results.filter((r) => !r.ok);

@@ -51,6 +51,11 @@ async function ensureUniversalSessionColumns() {
       ALTER TABLE public.chatbot_sessions
       ADD COLUMN IF NOT EXISTS session_context text NOT NULL DEFAULT 'NONE'
     `);
+    // Exact Rounding List / UI encounter bind (no new table)
+    await pool.execute(`
+      ALTER TABLE public.chatbot_sessions
+      ADD COLUMN IF NOT EXISTS encounter_id uuid NULL
+    `);
   })().catch((err) => {
     universalSessionColumnsReady = null;
     throw err;
@@ -99,16 +104,25 @@ async function createChatSession({
           created_by,
           redis_session_id,
           context_epoch,
-          session_context
+          session_context,
+          encounter_id
 
         )
 
-        VALUES (?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
 
         RETURNING *
 
         `,
-      [patientId || null, title, createdBy, redisSessionId, epoch, contextKind],
+      [
+        patientId || null,
+        title,
+        createdBy,
+        redisSessionId,
+        epoch,
+        contextKind,
+        encounterId || null,
+      ],
     );
 
     return result?.rows?.[0] || null;
@@ -363,6 +377,11 @@ async function updateChatSession(sessionId, data = {}, userId = null) {
     const sessionContext = updateContext
       ? normalizeSessionContext(data.sessionContext)
       : SESSION_CONTEXTS.NONE;
+    const updateEncounter = Object.prototype.hasOwnProperty.call(
+      data,
+      "encounterId",
+    );
+    const encounterId = updateEncounter ? data.encounterId || null : null;
 
     if (userId) {
       const [result] = await pool.execute(
@@ -396,6 +415,12 @@ async function updateChatSession(sessionId, data = {}, userId = null) {
                 ELSE session_context
               END,
 
+            encounter_id =
+              CASE
+                WHEN ?::boolean THEN ?
+                ELSE encounter_id
+              END,
+
             updated_at = NOW()
 
           WHERE id = ?
@@ -412,6 +437,8 @@ async function updateChatSession(sessionId, data = {}, userId = null) {
           contextEpoch,
           updateContext,
           sessionContext,
+          updateEncounter,
+          encounterId,
           sessionId,
           userId,
         ],
@@ -469,13 +496,22 @@ async function compareAndAdvanceContextEpoch({
           patient_id = ?,
           context_epoch = ?,
           session_context = ?,
+          encounter_id = ?,
           updated_at = NOW()
         WHERE id = ?
           AND created_by = ?
           AND COALESCE(context_epoch, 1) = ?
         RETURNING *
       `,
-      [patientId || null, next, contextKind, sessionId, userId, expected],
+      [
+        patientId || null,
+        next,
+        contextKind,
+        encounterId || null,
+        sessionId,
+        userId,
+        expected,
+      ],
     );
 
     return result?.rows?.[0] || null;

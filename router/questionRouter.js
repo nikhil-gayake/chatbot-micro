@@ -651,6 +651,28 @@ function classifyIntentDeterministic(prompt) {
     // keep classifying if bulk medical-codes detector unavailable
   }
 
+  // Create/generate IMC/clinical note draft MUST run before bulk extract /
+  // modify-summarized / encounter-list. Pasted "Case summary:" and tip chrome
+  // otherwise steal the turn into bulk extraction or ENCOUNTER_LIST.
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+      detectNoteType,
+      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(text)) {
+      return createIntentResult({
+        intent: INTENTS.WORKFLOW_ACTION,
+        source: "rules",
+        methodName: SAVE_NOTE_DRAFT_METHOD,
+        methodPayload: { noteType: detectNoteType(text) },
+        nextAction: "route_method",
+      });
+    }
+  } catch {
+    // keep classifying if note-draft detector unavailable
+  }
+
   try {
     const {
       detectBulkClinicalSummaryExtractionIntent,
@@ -805,28 +827,6 @@ function classifyIntentDeterministic(prompt) {
     }
   } catch {
     // keep classifying if seen/unseen detector unavailable
-  }
-
-  // Create/generate/save clinical note draft — BEFORE patient-lookup /
-  // encounter-list keywords so pasted "Patient Name:" / "visit history"
-  // inside clinical content cannot steal the create-note workflow.
-  try {
-    const {
-      detectSaveClinicalNoteDraftIntent,
-      detectNoteType,
-      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
-    } = require("../services/actions/clinicalNoteDraftAction");
-    if (detectSaveClinicalNoteDraftIntent(text)) {
-      return createIntentResult({
-        intent: INTENTS.WORKFLOW_ACTION,
-        source: "rules",
-        methodName: SAVE_NOTE_DRAFT_METHOD,
-        methodPayload: { noteType: detectNoteType(text) },
-        nextAction: "route_method",
-      });
-    }
-  } catch {
-    // keep classifying if note-draft detector unavailable
   }
 
   // Workflow / write-intent first — never confuse with note drafting
@@ -1169,7 +1169,36 @@ async function classifyIntent(prompt, options = {}) {
 
   let result = null;
 
-  if (useGemini) {
+  // Deterministic create/generate draft wins over Gemini. Large pastes often
+  // contain "encounter list" tip chrome / "Case summary:" sections that cause
+  // the LLM to mis-label the turn as ENCOUNTER_LIST or NOTE.
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+      detectNoteType,
+      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(prompt)) {
+      result = createIntentResult({
+        intent: INTENTS.WORKFLOW_ACTION,
+        confidence: 0.95,
+        reason: "deterministic create/save clinical note draft",
+        source: "rules",
+        methodName: SAVE_NOTE_DRAFT_METHOD,
+        methodPayload: { noteType: detectNoteType(prompt) },
+        nextAction: "route_method",
+        ambiguous: false,
+      });
+      logInfo("intent.create_note_draft", {
+        intent: result.intent,
+        methodName: result.methodName,
+      });
+    }
+  } catch {
+    // fall through to Gemini / other rules
+  }
+
+  if (!result && useGemini) {
     try {
       const gemini = await classifyWithGemini(prompt, { history });
       if (gemini?.intent) {

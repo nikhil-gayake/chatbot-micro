@@ -235,10 +235,14 @@ function ensureDraftUnderPatientHeader({
 const CREATEABLE_NOTE_TYPE_RE =
   /\b(imc\b[\s\S]{0,40}\b(?:consult(?:ation)?\s+)?note|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note|h\s*&\s*p|history\s+and\s+physical|discharge\s+(?:summary|note)|note)\b/i;
 
+/** Explicit note-generation verbs (create / generate / prepare / convert). */
+const CREATE_NOTE_VERB_RE =
+  /\b(create|generate|prepare|convert|draft|write)\b/i;
+
 /**
  * Detect generate/save/update clinical note draft write intents.
- * Plain "prepare a note" / summarize-only must NOT match.
- * "Create an IMC Consult Note" DOES match (draft via ActionGateway).
+ * "Create / Generate / Prepare / Convert … IMC Consult Note" DOES match.
+ * Bare "summarize the note" / retrieval-only must NOT match.
  */
 function detectSaveClinicalNoteDraftIntent(prompt) {
   const lower = String(prompt || "")
@@ -255,12 +259,40 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
     /\bsave\s+or\s+update\b/.test(lower) ||
     /\bwithout\s+sign(?:ing)?\b/.test(lower);
 
-  // Create/generate a specific clinical note → draft save workflow
-  // (instruction verbs near the start win over keywords buried in pasted text).
-  const instructionHead = lower.slice(0, 400);
+  // Create/generate/prepare/convert may be at START or END of a large paste
+  // (clinicians often paste vitals/H&P first, then "Create a IMC Consult Note").
+  const instructionHead = lower.slice(0, 500);
+  const instructionTail = lower.slice(-500);
+  const createCommandLines = lower
+    .split(/\n/)
+    .filter(
+      (line) =>
+        CREATE_NOTE_VERB_RE.test(line) && CREATEABLE_NOTE_TYPE_RE.test(line),
+    )
+    .slice(0, 8)
+    .join("\n");
+  const instructionFocus = `${instructionHead}\n${instructionTail}\n${createCommandLines}`;
+
+  const namedNoteTarget =
+    /\b(imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note)\b/;
+
   const wantsCreateDraft =
-    /\b(create|generate)\b/.test(instructionHead) &&
-    CREATEABLE_NOTE_TYPE_RE.test(instructionHead);
+    (CREATE_NOTE_VERB_RE.test(instructionFocus) &&
+      CREATEABLE_NOTE_TYPE_RE.test(instructionFocus)) ||
+    /\b(create|generate|prepare|convert|draft|write)\b[\s\S]{0,100}\b(imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note)\b/.test(
+      lower,
+    ) ||
+    /\b(imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note)\b[\s\S]{0,60}\b(create|generate|prepare|convert)\b/.test(
+      lower,
+    ) ||
+    // "Convert this into an IMC consult note" / "… using this information"
+    (/\bconvert\b[\s\S]{0,40}\binto\b/.test(lower) &&
+      namedNoteTarget.test(lower)) ||
+    (/\b(using this information|from the above|from the pasted|from (?:the )?details above)\b/.test(
+      lower,
+    ) &&
+      namedNoteTarget.test(lower) &&
+      CREATE_NOTE_VERB_RE.test(lower));
 
   if (!wantsPersist && !wantsCreateDraft) return null;
 
@@ -273,25 +305,27 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
   }
 
   // Phase 2.6 / 2.7 — free-prompt note edits use dedicated modify methods.
-  // Do not steal Scenario 1 generate+save prompts that mention exam findings.
+  // IMPORTANT: clinical pastes often include section headers like
+  // "Case summary:" / "Assessment" — those must NOT cancel an explicit
+  // create/generate command (e.g. trailing "Create a IMC Consult Note").
   if (
-    /\b(summarized?\s+notes?|rewrite\s+the\s+summary|summar(?:y|ies)\b)/.test(
-      lower,
-    )
+    !wantsCreateDraft &&
+    !wantsPersist &&
+    /\b(summarized?\s+notes?|rewrite\s+the\s+summary)\b/.test(lower)
   ) {
     return null;
   }
 
   // Retrieval-only ("provide / give me the note") is not create/save
   if (
-    /\b(provide|give|show|display|fetch|retrieve|open)\b/.test(instructionHead) &&
-    !/\b(create|generate|save|update|prepare|draft)\b/.test(instructionHead)
+    /\b(provide|give|show|display|fetch|retrieve|open)\b/.test(instructionFocus) &&
+    !/\b(create|generate|save|update|prepare|draft)\b/.test(instructionFocus)
   ) {
     return null;
   }
 
   const isDraftGenerateOrSave =
-    /\b(generate|create|prepare)\b/.test(lower) ||
+    /\b(generate|create|prepare|convert|draft|write)\b/.test(lower) ||
     /\b(save|persist)\b/.test(lower) ||
     /\bsave\s+or\s+update\b/.test(lower);
 
@@ -301,12 +335,46 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
       /\bhpi\b/.test(lower) ||
       /\b(examination|physical\s+exam)\s+section\b/.test(lower) ||
       (/\b(assessment|plan|follow[\s-]?up)\s+section\b/.test(lower) &&
-        !/\b(save|generate|create|persist)\b/.test(lower)))
+        !/\b(save|generate|create|persist|prepare|convert)\b/.test(lower)))
   ) {
     return null;
   }
 
   return { matched: true };
+}
+
+/**
+ * True when a prior user turn looks like pasted raw clinical source text
+ * (not a short command). Used to recover facts when the create command is
+ * alone on the follow-up turn.
+ */
+function looksLikeRawClinicalPaste(text) {
+  const raw = String(text || "").trim();
+  if (raw.length < 120) return false;
+  if (detectSaveClinicalNoteDraftIntent(raw) && raw.length < 280) return false;
+  const lower = raw.toLowerCase();
+  const markers = [
+    /\bchief\s+complaint\b/,
+    /\bhpi\b/,
+    /\bhistory\s+of\s+present\s+illness\b/,
+    /\bphysical\s+exam/,
+    /\bvitals?\b/,
+    /\bmedications?\b/,
+    /\bassessment\b/,
+    /\brecommendations?\b/,
+    /\bros\b/,
+    /\breview\s+of\s+systems\b/,
+    /\blabs?\b/,
+    /\bimaging\b/,
+    /\bnihss\b/,
+    /\bcase\s+summary\b/,
+    /\bflowsheets?\b/,
+  ];
+  let hits = 0;
+  for (const re of markers) {
+    if (re.test(lower)) hits += 1;
+  }
+  return hits >= 2 || (hits >= 1 && raw.length >= 400);
 }
 
 function detectNoteType(prompt) {
@@ -332,15 +400,32 @@ function detectNoteType(prompt) {
 }
 
 /**
- * Strip instruction boilerplate; keep clinician-supplied clinical text.
+ * Strip instruction boilerplate / chat chrome; keep clinician-supplied clinical text.
  */
 function extractClinicalFactsFromPrompt(prompt) {
   const raw = String(prompt || "").trim();
   if (!raw) return "";
 
   let text = raw
+    // Drop exported chat chrome / ready-message tips if pasted into the composer
     .replace(
-      /^[\s\S]*?\b(?:generate|create|prepare|draft|write|update)\b[\s\S]{0,120}?\bnote\b[^\n]*[:.]?\s*/i,
+      /^[\s\S]*?\nYou:\s*/i,
+      (m) => (m.length < raw.length * 0.5 ? "" : m),
+    )
+    .replace(
+      /^.*\bTry:\s*encounter list\b[^\n]*\n+/im,
+      "",
+    )
+    .replace(
+      /\n(?:Create|Generate|Prepare|Convert|Draft|Write)\b[^\n]{0,120}\b(?:IMC\b[^\n]{0,40})?(?:consult(?:ation)?\s+)?note[^\n]*$/i,
+      "",
+    )
+    .replace(
+      /^(?:Create|Generate|Prepare|Convert|Draft|Write)\b[^\n]{0,120}\b(?:IMC\b[^\n]{0,40})?(?:consult(?:ation)?\s+)?note[^\n]*[:.]?\s*/i,
+      "",
+    )
+    .replace(
+      /^[\s\S]*?\b(?:generate|create|prepare|draft|write|update|convert)\b[\s\S]{0,120}?\bnote\b[^\n]*[:.]?\s*/i,
       "",
     )
     .replace(
@@ -361,12 +446,51 @@ function extractClinicalFactsFromPrompt(prompt) {
       /\bupdate\s+the\s+existing\s+clinical\s+note[\s\S]{0,200}?:/gi,
       "",
     )
+    .replace(
+      /\b(?:using this information|from the above details|from the pasted)\b[^\n]*/gi,
+      "",
+    )
     .trim();
 
   // If stripping removed everything, fall back to full prompt (LLM still
   // instructed not to invent facts).
   if (text.length < 40) text = raw;
-  return text.slice(0, 8000);
+  return text.slice(0, 12000);
+}
+
+/**
+ * Collect authoritative clinical source text from the current prompt and
+ * same-session prior user turns (never assistant tips / other patients'
+ * unrelated chat chrome alone).
+ */
+function collectClinicalFactsFromPromptAndHistory(prompt, history = []) {
+  const current = String(prompt || "").trim();
+  let facts = extractClinicalFactsFromPrompt(current);
+  if (facts && facts.length >= 80 && looksLikeRawClinicalPaste(facts)) {
+    return facts;
+  }
+  if (facts && facts.length >= 200) return facts;
+
+  if (!Array.isArray(history) || !history.length) return facts || "";
+
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const turn = history[i];
+    if (!turn || turn.role !== "user") continue;
+    const prev = String(turn.content || "").trim();
+    if (!prev || prev === current) continue;
+
+    // Prefer prior create+paste turns, else large clinical pastes
+    if (detectSaveClinicalNoteDraftIntent(prev) || looksLikeRawClinicalPaste(prev)) {
+      const priorFacts = extractClinicalFactsFromPrompt(prev);
+      if (priorFacts && priorFacts.length >= 40) {
+        // If current turn also had short facts, keep prior as source of truth
+        if (!facts || facts.length < 80 || priorFacts.length > facts.length) {
+          return priorFacts;
+        }
+      }
+    }
+  }
+  return facts || "";
 }
 
 function formatDosForNotesApi(dos) {
@@ -395,8 +519,8 @@ function normalizeIdentityToken(value) {
 /**
  * Extract patient-identity hints from clinician-pasted clinical content.
  * Used only to BLOCK mismatched chart writes — never to switch context.
- * Only labeled identity fields (Patient Name / Name / MRN / DOB) count —
- * never free-text "Last, First" guesses from clinical prose.
+ * Prefer labeled Patient Name / MRN / DOB. Also catch high-confidence
+ * "Name is a N-year-old …" introductions in case summaries.
  */
 function extractIdentityHintsFromClinicalText(text) {
   const raw = String(text || "");
@@ -433,6 +557,27 @@ function extractIdentityHintsFromClinicalText(text) {
     // Ignore non-name leftovers
     if (name && /[A-Za-z]{2,}/.test(name) && name.split(/\s+/).length <= 6) {
       hints.fullName = name;
+    }
+  }
+
+  // High-confidence clinical intro: "Ronald C Oster is a 79-year-old male…"
+  // or after "Case summary:" — never used to switch patients, only to block.
+  if (!hints.fullName) {
+    const intro = raw.match(
+      /(?:^|\n)\s*(?:case\s+summary\s*[:\-]?\s*)?([A-Z][a-z]+(?:\s+[A-Z]\.?)?(?:\s+[A-Z][a-z]+)+)\s+is\s+an?\s+\d{1,3}[\s-]*year[\s-]*old\b/m,
+    );
+    if (intro) {
+      const name = String(intro[1] || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (
+        name &&
+        name.split(/\s+/).length >= 2 &&
+        name.split(/\s+/).length <= 5 &&
+        !/^(chief|patient|history|physical|assessment|review|case)\b/i.test(name)
+      ) {
+        hints.fullName = name;
+      }
     }
   }
 
@@ -693,6 +838,27 @@ async function generateClinicalNoteDraftText({
   }
 
   const existing = String(existingNoteText || "").trim();
+  const isImcConsult =
+    /imc/i.test(String(noteType || "")) && /consult/i.test(String(noteType || ""));
+  const structureGuide = isImcConsult
+    ? `
+IMC CONSULT NOTE STRUCTURE (include each heading; write "Not provided." when the source text lacks that section):
+1. Chief Complaint
+2. History of Present Illness
+3. Relevant Medical and Surgical History
+4. Current Medications
+5. Review of Systems
+6. Physical Examination
+7. Vitals
+8. Laboratory and Imaging Results
+9. Assessment
+10. Plan and Recommendations
+`.trim()
+    : `
+Organize into appropriate clinical sections for NOTE TYPE "${noteType}".
+If a typical section has no data in the source, omit it or state "Not provided."
+`.trim();
+
   const prompt = `
 You are generating a clinical note DRAFT for a clinician chatbot.
 
@@ -701,7 +867,7 @@ NOTE TYPE: ${noteType}
 
 USER-SUPPLIED CLINICAL FACTS (authoritative for new content — do not contradict):
 """
-${facts.slice(0, 6000)}
+${facts.slice(0, 10000)}
 """
 
 EXISTING NOTE CONTENT (chart — preserve unrelated information on update):
@@ -709,14 +875,20 @@ EXISTING NOTE CONTENT (chart — preserve unrelated information on update):
 ${existing ? existing.slice(0, 6000) : "(none)"}
 """
 
+${structureGuide}
+
 STRICT RULES:
-1. Do NOT invent diagnoses, vitals, medications, exam findings, labs, or history not present in the user-supplied facts or existing note.
-2. Clearly use only provided information. If a typical section has no data, omit it or state "Not provided."
-3. Organize into appropriate clinical sections for the note type.
-4. On UPDATE: add/merge the new facts into relevant sections; do not remove unrelated existing content.
-5. On CREATE: build the note only from user-supplied facts.
-6. Do NOT include a PATIENT INFORMATION header, MRN/FIN/DOB block, or separator lines of equals signs — the system prepends that header.
-7. Return ONLY the clinical note body (no preamble, no markdown fences, no "here is the note").
+1. Do NOT invent diagnoses, vitals, medications, exam findings, labs, ROS negatives, or history not present in the user-supplied facts or existing note.
+2. Summarize repetitive content, but preserve clinically important findings, dates, medication names/doses, and investigation values.
+3. Do not convert an undocumented examination into a normal exam.
+4. Do not assume ROS is negative unless documented.
+5. Preserve clinical uncertainty and contradictory findings; do not silently resolve them.
+6. Do not introduce new diagnoses or treatment recommendations beyond what the source supports.
+7. On UPDATE: add/merge the new facts into relevant sections; do not remove unrelated existing content.
+8. On CREATE: build the note only from user-supplied facts.
+9. Produce a complete, readable clinical note body — not a short bullet summary only.
+10. Do NOT include a PATIENT INFORMATION header, MRN/FIN/DOB block, or separator lines of equals signs — the system prepends that header.
+11. Return ONLY the clinical note body (no preamble, no markdown fences, no "here is the note").
 `.trim();
 
   const draft = String((await runChatEngine(prompt)) || "").trim();
@@ -746,7 +918,10 @@ async function previewClinicalNoteDraftSave(pool, clinicalContext, args = {}) {
   const noteType = args.noteType || existing?.noteType || detectNoteType(args.hintPrompt || "");
   const clinicalFacts =
     String(args.clinicalFacts || "").trim() ||
-    extractClinicalFactsFromPrompt(args.hintPrompt || "");
+    collectClinicalFactsFromPromptAndHistory(
+      args.hintPrompt || "",
+      args.history || [],
+    );
 
   // Never attach another patient's pasted content to the selected chart
   const identity = await assertClinicalContentMatchesActivePatient(
@@ -1015,6 +1190,8 @@ module.exports = {
   detectSaveClinicalNoteDraftIntent,
   detectNoteType,
   extractClinicalFactsFromPrompt,
+  collectClinicalFactsFromPromptAndHistory,
+  looksLikeRawClinicalPaste,
   extractIdentityHintsFromClinicalText,
   evaluateClinicalIdentityMatch,
   assertClinicalContentMatchesActivePatient,

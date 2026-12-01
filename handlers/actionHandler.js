@@ -93,6 +93,7 @@ async function handleRegisteredMethodRequest({
   forceRoute = false,
   preRouted = null,
   authToken = null,
+  collectionRef = null,
 }) {
   const patientBound = hasAuthorizedPatientScope(clinicalContext);
   const practiceBound = hasAuthorizedPracticeScope(clinicalContext);
@@ -145,9 +146,11 @@ async function handleRegisteredMethodRequest({
     payload: {
       ...(routed.payload || {}),
       hintPrompt: prompt,
+      ...(collectionRef ? { collectionRef } : {}),
     },
     history,
     pool,
+    collectionRef,
   });
 
   if (!prepared.ok && prepared.needsInput) {
@@ -155,6 +158,38 @@ async function handleRegisteredMethodRequest({
   }
   if (!prepared.ok) {
     return prepared.error || "Unable to prepare that API method request.";
+  }
+
+  // Named worklist patient matched multiple encounters — ask, do not guess
+  if (
+    routed.methodName === "mark_encounter_seen_status" &&
+    !prepared.payload?.encounterId &&
+    (prepared.payload?.resolveReason === "named_worklist_ambiguous" ||
+      prepared.payload?.resolveReason === "named_conflicts_sticky_context" ||
+      prepared.payload?.resolveReason === "named_patient_not_in_worklist")
+  ) {
+    try {
+      const {
+        formatAmbiguousWorklistAsk,
+      } = require("../services/actions/namedWorklistTargetResolver");
+      if (
+        prepared.payload.resolveReason === "named_worklist_ambiguous" &&
+        Array.isArray(prepared.payload.resolveMatches) &&
+        prepared.payload.resolveMatches.length
+      ) {
+        return formatAmbiguousWorklistAsk(
+          prepared.payload.resolveMatches,
+          prepared.payload.resolveExtracted || {},
+        );
+      }
+    } catch {
+      /* fall through */
+    }
+    return (
+      "I need the exact encounter for that patient. " +
+      "Please pick it from the worklist (Encounter ID) or say which date of service to use. " +
+      "I will not use a previously selected patient/encounter when you named someone else."
+    );
   }
 
   // Read/derive methods (e.g. sticky summarize): run immediately — no confirm.
@@ -182,6 +217,7 @@ async function handleRegisteredMethodRequest({
     payload: prepared.payload,
     pool,
     authToken,
+    history,
   });
 
   if (!previewed.ok && previewed.needsInput) {
@@ -263,6 +299,7 @@ async function handleSupportedWorkflowAction({
   forceRoute = false,
   authToken = null,
   preRouted = null,
+  collectionRef = null,
 }) {
   try {
     const pendingReply = await handlePendingActionReply({
@@ -282,6 +319,7 @@ async function handleSupportedWorkflowAction({
       forceRoute,
       preRouted,
       authToken,
+      collectionRef,
     });
     if (methodReply) return methodReply;
 

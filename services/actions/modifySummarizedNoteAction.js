@@ -62,11 +62,22 @@ function detectModifySummarizedNoteIntent(prompt) {
   }
   if (/\b(sign|unsign|finalize|bulk)\b/.test(lower)) return null;
 
+  // Explicit create/generate draft wins over summarize-tip / Case summary noise
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+    } = require("./clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
+  } catch {
+    // continue with modify detection
+  }
+
   // Original-note generate+save stays on draft method
   if (
     /\b(generate|create|prepare)\b/.test(lower) &&
-    /\b(clinical\s+note|progress\s+note|soap)\b/.test(lower) &&
-    /\b(save|persist)\b/.test(lower)
+    /\b(clinical\s+note|progress\s+note|soap|imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note)\b/.test(
+      lower,
+    )
   ) {
     return null;
   }

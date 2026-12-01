@@ -11,6 +11,7 @@ const {
   detectSaveClinicalNoteDraftIntent,
   detectNoteType,
   extractClinicalFactsFromPrompt,
+  collectClinicalFactsFromPromptAndHistory,
   resolveEncounterTargetForWrite,
   assertEncounterEligibleForDraftWrite,
   previewClinicalNoteDraftSave,
@@ -106,24 +107,20 @@ function ensureSaveClinicalNoteDraftMethod() {
       if (!next.noteType && hint) {
         next.noteType = detectNoteType(hint);
       }
-      if (!next.clinicalFacts && hint) {
-        const facts = extractClinicalFactsFromPrompt(hint);
+      // Same-message paste OR prior-turn raw clinical text in this session
+      if (!next.clinicalFacts) {
+        const facts = collectClinicalFactsFromPromptAndHistory(hint, history);
         if (facts && facts.length >= 40) next.clinicalFacts = facts;
       }
-      // Follow-up turn may be only an encounter UUID — recover facts from history
-      if (!next.clinicalFacts && Array.isArray(history)) {
+      if (!next.noteType && Array.isArray(history)) {
         for (let i = history.length - 1; i >= 0; i -= 1) {
           const turn = history[i];
           if (!turn || turn.role !== "user") continue;
           const prev = String(turn.content || "").trim();
-          if (!prev || prev === hint) continue;
+          if (!prev) continue;
           if (detectSaveClinicalNoteDraftIntent(prev)) {
-            const facts = extractClinicalFactsFromPrompt(prev);
-            if (facts && facts.length >= 40) {
-              next.clinicalFacts = facts;
-              if (!next.noteType) next.noteType = detectNoteType(prev);
-              break;
-            }
+            next.noteType = detectNoteType(prev);
+            break;
           }
         }
       }
@@ -148,16 +145,25 @@ function ensureSaveClinicalNoteDraftMethod() {
         }
       }
 
-      delete next.hintPrompt;
+      // Keep command + history for preview fact recovery / identity checks.
+      // prepareMethodCall may run twice; never wipe a previously attached history.
+      next.history =
+        Array.isArray(history) && history.length
+          ? history
+          : Array.isArray(next.history)
+            ? next.history
+            : [];
+      next.hintPrompt = hint || next.hintPrompt || "";
       return next;
     },
 
-    async preview({ args, clinicalContext, pool }) {
+    async preview({ args, clinicalContext, pool, history }) {
       const previewArgs = {
         ...args,
         draftText: args.draftText || "",
         clinicalFacts: args.clinicalFacts || "",
-        hintPrompt: args.clinicalFacts || "",
+        hintPrompt: args.hintPrompt || args.clinicalFacts || "",
+        history: args.history || history || [],
       };
       return previewClinicalNoteDraftSave(pool, clinicalContext, previewArgs);
     },

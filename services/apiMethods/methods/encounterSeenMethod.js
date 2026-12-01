@@ -61,9 +61,20 @@ function ensureEncounterSeenMethod() {
       },
     },
 
-    async resolvePayload({ payload, clinicalContext, history, pool }) {
+    async resolvePayload({
+      payload,
+      clinicalContext,
+      history,
+      pool,
+      collectionRef = null,
+    }) {
       const next = { ...payload };
       const hint = String(next.hintPrompt || "").trim();
+      const worklistCollection =
+        collectionRef ||
+        next.collectionRef ||
+        next.lastWorklistCollection ||
+        null;
 
       // Infer seen/unseen from clinician wording ("seen it", "unseen this", …)
       // so LLM-routed calls with empty payload do not ask a useless yes/no.
@@ -78,6 +89,7 @@ function ensureEncounterSeenMethod() {
         }
       }
 
+      // Prefer encounterId already resolved from named worklist bind (aiController)
       if (!next.encounterId && pool) {
         let encounters = [];
         try {
@@ -92,14 +104,27 @@ function ensureEncounterSeenMethod() {
           history,
           clinicalContext,
           encounters,
+          collectionRef: worklistCollection,
+          preferNamedWorklist: true,
         });
         if (resolved.encounterId) {
           next.encounterId = resolved.encounterId;
+          next.resolveReason = resolved.reason || null;
+        } else if (
+          resolved.reason === "named_worklist_ambiguous" ||
+          resolved.reason === "named_patient_not_in_worklist" ||
+          resolved.reason === "named_conflicts_sticky_context"
+        ) {
+          next.resolveReason = resolved.reason;
+          next.resolveMatches = resolved.matches || [];
+          next.resolveExtracted = resolved.extracted || null;
         }
       }
 
       delete next.hintPrompt;
       delete next.intentSeen;
+      delete next.collectionRef;
+      delete next.lastWorklistCollection;
       return next;
     },
 

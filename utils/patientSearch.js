@@ -95,6 +95,36 @@ function extractPatientQueryDeterministic(message) {
     }
   }
 
+  // "mark Jennifer Robinson as seen" / "Can you mark Jennifer Robinson as seen?"
+  const markFirstLast = text.match(
+    /\b(?:mark|unseen|seen)\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\s+(?:as\s+)?(?:un)?seen\b/i,
+  );
+  if (markFirstLast) {
+    const first = markFirstLast[1].trim();
+    const last = markFirstLast[2].trim();
+    if (
+      !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
+      !ACTION_NAME_STOPWORDS.has(last.toLowerCase())
+    ) {
+      return { name: `${last}, ${first}` };
+    }
+  }
+
+  // Broader "First Last" near mark/seen when comma form was absent
+  const firstLastNearAction = text.match(
+    /\b(?:mark|for|patient)\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
+  );
+  if (firstLastNearAction) {
+    const first = firstLastNearAction[1].trim();
+    const last = firstLastNearAction[2].trim();
+    if (
+      !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
+      !ACTION_NAME_STOPWORDS.has(last.toLowerCase())
+    ) {
+      return { name: `${last}, ${first}` };
+    }
+  }
+
   const mrn = text.match(/\bmrn\s*[:#]?\s*([A-Za-z0-9_-]{2,})\b/i);
   if (mrn) {
     return { mrn: mrn[1] };
@@ -305,4 +335,5 @@ module.exports = {
   resolveNamedPatientFromPrompt,
   findPatients,
   SEARCH_RESULT_LIMIT,
+  ACTION_NAME_STOPWORDS,
 };
