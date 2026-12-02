@@ -235,9 +235,17 @@ function ensureDraftUnderPatientHeader({
 const CREATEABLE_NOTE_TYPE_RE =
   /\b(imc\b[\s\S]{0,40}\b(?:consult(?:ation)?\s+)?note|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note|h\s*&\s*p|history\s+and\s+physical|discharge\s+(?:summary|note)|note)\b/i;
 
-/** Explicit note-generation verbs (create / generate / prepare / convert). */
+/**
+ * Explicit note-generation verbs (create / generate / prepare / convert).
+ * Includes common typos (Genreate / Genereate) so Global Chat paste+command
+ * never falls through to practice worklist / bulk review.
+ */
 const CREATE_NOTE_VERB_RE =
-  /\b(create|generate|prepare|convert|draft|write)\b/i;
+  /\b(create|generate|genreate|genereate|generat|prepare|convert|draft|write)\b/i;
+
+/** Verb tokens reused in multi-pattern create detection (keep in sync with RE). */
+const CREATE_NOTE_VERB_ALT =
+  "create|generate|genreate|genereate|generat|prepare|convert|draft|write";
 
 /**
  * Detect generate/save/update clinical note draft write intents.
@@ -276,30 +284,37 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
   const namedNoteTarget =
     /\b(imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note)\b/;
 
+  const createThenNoteRe = new RegExp(
+    `\\b(?:${CREATE_NOTE_VERB_ALT})\\b[\\s\\S]{0,100}\\b(imc\\b[\\s\\S]{0,40}\\bnote|consult(?:ation)?\\s+note|progress\\s+note|clinical\\s+note|soap\\s+note)\\b`,
+  );
+  const noteThenCreateRe = new RegExp(
+    `\\b(imc\\b[\\s\\S]{0,40}\\bnote|consult(?:ation)?\\s+note|progress\\s+note|clinical\\s+note|soap\\s+note)\\b[\\s\\S]{0,60}\\b(?:${CREATE_NOTE_VERB_ALT}|create|generate|prepare|convert)\\b`,
+  );
+
   const wantsCreateDraft =
     (CREATE_NOTE_VERB_RE.test(instructionFocus) &&
       CREATEABLE_NOTE_TYPE_RE.test(instructionFocus)) ||
-    /\b(create|generate|prepare|convert|draft|write)\b[\s\S]{0,100}\b(imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note)\b/.test(
-      lower,
-    ) ||
-    /\b(imc\b[\s\S]{0,40}\bnote|consult(?:ation)?\s+note|progress\s+note|clinical\s+note|soap\s+note)\b[\s\S]{0,60}\b(create|generate|prepare|convert)\b/.test(
-      lower,
-    ) ||
+    createThenNoteRe.test(lower) ||
+    noteThenCreateRe.test(lower) ||
     // "Convert this into an IMC consult note" / "… using this information"
     (/\bconvert\b[\s\S]{0,40}\binto\b/.test(lower) &&
       namedNoteTarget.test(lower)) ||
-    (/\b(using this information|from the above|from the pasted|from (?:the )?details above)\b/.test(
+    // "Summarize this clinical document into an IMC Consult Note"
+    (/\bsummarize\b[\s\S]{0,100}\binto\b/.test(lower) &&
+      namedNoteTarget.test(lower)) ||
+    (/\b(using this information|from the above|from the pasted|from (?:the )?details above|from the (?:above|pasted|supplied) (?:text|document|information))\b/.test(
       lower,
     ) &&
       namedNoteTarget.test(lower) &&
-      CREATE_NOTE_VERB_RE.test(lower));
+      (CREATE_NOTE_VERB_RE.test(lower) || /\bsummarize\b/.test(lower)));
 
   if (!wantsPersist && !wantsCreateDraft) return null;
 
   // Status / signing-only questions are not this method
   if (
     /\b(sign|unsign|finalize)\b/.test(lower) &&
-    !/\b(save|update|generate|draft|prepare|create)\b/.test(lower)
+    !CREATE_NOTE_VERB_RE.test(lower) &&
+    !/\b(save|update|draft|prepare)\b/.test(lower)
   ) {
     return null;
   }
@@ -319,14 +334,15 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
   // Retrieval-only ("provide / give me the note") is not create/save
   if (
     /\b(provide|give|show|display|fetch|retrieve|open)\b/.test(instructionFocus) &&
-    !/\b(create|generate|save|update|prepare|draft)\b/.test(instructionFocus)
+    !CREATE_NOTE_VERB_RE.test(instructionFocus) &&
+    !/\b(save|update|prepare|draft|summarize)\b/.test(instructionFocus)
   ) {
     return null;
   }
 
   const isDraftGenerateOrSave =
-    /\b(generate|create|prepare|convert|draft|write)\b/.test(lower) ||
-    /\b(save|persist)\b/.test(lower) ||
+    CREATE_NOTE_VERB_RE.test(lower) ||
+    /\b(save|persist|summarize)\b/.test(lower) ||
     /\bsave\s+or\s+update\b/.test(lower);
 
   if (
@@ -335,12 +351,52 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
       /\bhpi\b/.test(lower) ||
       /\b(examination|physical\s+exam)\s+section\b/.test(lower) ||
       (/\b(assessment|plan|follow[\s-]?up)\s+section\b/.test(lower) &&
-        !/\b(save|generate|create|persist|prepare|convert)\b/.test(lower)))
+        !/\b(save|generate|genreate|create|persist|prepare|convert|summarize)\b/.test(
+          lower,
+        )))
   ) {
     return null;
   }
 
   return { matched: true };
+}
+
+/**
+ * Normalize pasted DOB tokens (MM/DD/YYYY, YYYY-MM-DD, etc.) to YYYY-MM-DD.
+ * Used only for authorized practice patient lookup — never as encounter IDs.
+ */
+function normalizePastedDobToYmd(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return null;
+  const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const us = raw.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (us) {
+    const mm = String(us[1]).padStart(2, "0");
+    const dd = String(us[2]).padStart(2, "0");
+    return `${us[3]}-${mm}-${dd}`;
+  }
+  const euro = raw.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2})$/);
+  if (euro) {
+    // Ambiguous 2-digit year — skip rather than guess
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Build a practice-scoped patient search query from pasted clinical identity
+ * hints. Never treats CSN / Visit number as TiaMD encounter or patient IDs.
+ */
+function buildPatientLookupQueryFromClinicalHints(hints) {
+  if (!hints) return null;
+  const query = {};
+  if (hints.mrn) query.mrn = String(hints.mrn).trim();
+  if (hints.fullName) query.name = String(hints.fullName).trim();
+  const dobYmd = normalizePastedDobToYmd(hints.dob);
+  if (dobYmd) query.dob = dobYmd;
+  if (!query.mrn && !query.name && !query.dob) return null;
+  return query;
 }
 
 /**
@@ -417,15 +473,15 @@ function extractClinicalFactsFromPrompt(prompt) {
       "",
     )
     .replace(
-      /\n(?:Create|Generate|Prepare|Convert|Draft|Write)\b[^\n]{0,120}\b(?:IMC\b[^\n]{0,40})?(?:consult(?:ation)?\s+)?note[^\n]*$/i,
+      /\n(?:Create|Generate|Genreate|Genereate|Generat|Prepare|Convert|Draft|Write|Summarize)\b[^\n]{0,160}\b(?:IMC\b[^\n]{0,40})?(?:consult(?:ation)?\s+)?note[^\n]*$/i,
       "",
     )
     .replace(
-      /^(?:Create|Generate|Prepare|Convert|Draft|Write)\b[^\n]{0,120}\b(?:IMC\b[^\n]{0,40})?(?:consult(?:ation)?\s+)?note[^\n]*[:.]?\s*/i,
+      /^(?:Create|Generate|Genreate|Genereate|Generat|Prepare|Convert|Draft|Write|Summarize)\b[^\n]{0,160}\b(?:IMC\b[^\n]{0,40})?(?:consult(?:ation)?\s+)?note[^\n]*[:.]?\s*/i,
       "",
     )
     .replace(
-      /^[\s\S]*?\b(?:generate|create|prepare|draft|write|update|convert)\b[\s\S]{0,120}?\bnote\b[^\n]*[:.]?\s*/i,
+      /^[\s\S]*?\b(?:generate|genreate|genereate|generat|create|prepare|draft|write|update|convert|summarize)\b[\s\S]{0,120}?\bnote\b[^\n]*[:.]?\s*/i,
       "",
     )
     .replace(
@@ -1193,6 +1249,8 @@ module.exports = {
   collectClinicalFactsFromPromptAndHistory,
   looksLikeRawClinicalPaste,
   extractIdentityHintsFromClinicalText,
+  normalizePastedDobToYmd,
+  buildPatientLookupQueryFromClinicalHints,
   evaluateClinicalIdentityMatch,
   assertClinicalContentMatchesActivePatient,
   formatDosForNotesApi,

@@ -121,7 +121,10 @@ function memoryPool(patientRow = null) {
       if (/SELECT\s+1\s+AS\s+ok/i.test(text)) {
         return [[{ ok: 1 }]];
       }
-      if (text.includes("FROM public.patients") && text.includes("WHERE id")) {
+      if (
+        text.includes("FROM public.patients") &&
+        (text.includes("WHERE id") || text.includes("WHERE p.id"))
+      ) {
         return [[patient]];
       }
       if (
@@ -188,10 +191,12 @@ async function main() {
   const phrases = [
     "Create a IMC Consult Note",
     "Generate IMC Consult Note",
+    "Genreate a IMC consult note",
     "Prepare an IMC consultation note",
     "Convert this into an IMC consult note",
     "Create a consult note using this information",
     "Prepare a consultation note from the above details",
+    "Summarize this clinical document into an IMC Consult Note",
   ];
   let phraseOk = true;
   for (const phrase of phrases) {

@@ -556,6 +556,29 @@ function classifyIntentDeterministic(prompt) {
   const text = String(prompt || "");
   const lower = text.toLowerCase();
 
+  // Create/generate IMC/clinical note draft MUST run before bulk / worklist
+  // detectors. Large clinical pastes often contain "unassigned", "show list",
+  // "looking for encounter", or "Case summary:" which otherwise steal the turn
+  // into BULK_ACTION / PRACTICE_WORKFLOW (e.g. 12k+ unassigned encounters).
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+      detectNoteType,
+      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(text)) {
+      return createIntentResult({
+        intent: INTENTS.WORKFLOW_ACTION,
+        source: "rules",
+        methodName: SAVE_NOTE_DRAFT_METHOD,
+        methodPayload: { noteType: detectNoteType(text) },
+        nextAction: "route_method",
+      });
+    }
+  } catch {
+    // keep classifying if note-draft detector unavailable
+  }
+
   // Practice bulk writes before single-encounter workflow keywords
   try {
     const {
@@ -649,28 +672,6 @@ function classifyIntentDeterministic(prompt) {
     }
   } catch {
     // keep classifying if bulk medical-codes detector unavailable
-  }
-
-  // Create/generate IMC/clinical note draft MUST run before bulk extract /
-  // modify-summarized / encounter-list. Pasted "Case summary:" and tip chrome
-  // otherwise steal the turn into bulk extraction or ENCOUNTER_LIST.
-  try {
-    const {
-      detectSaveClinicalNoteDraftIntent,
-      detectNoteType,
-      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
-    } = require("../services/actions/clinicalNoteDraftAction");
-    if (detectSaveClinicalNoteDraftIntent(text)) {
-      return createIntentResult({
-        intent: INTENTS.WORKFLOW_ACTION,
-        source: "rules",
-        methodName: SAVE_NOTE_DRAFT_METHOD,
-        methodPayload: { noteType: detectNoteType(text) },
-        nextAction: "route_method",
-      });
-    }
-  } catch {
-    // keep classifying if note-draft detector unavailable
   }
 
   try {
@@ -847,12 +848,28 @@ function classifyIntentDeterministic(prompt) {
     });
   }
 
-  // Practice worklists before patient encounter lists (no patient required)
+  // Practice worklists before patient encounter lists (no patient required).
+  // Prefer keyword list, then the shared detector (covers date-scoped
+  // "list of patients for 12/02/2026" and similar phrasing).
   if (includesAny(lower, PRACTICE_WORKFLOW_KEYWORDS)) {
     return createIntentResult({
       intent: INTENTS.PRACTICE_WORKFLOW,
       source: "rules",
     });
+  }
+  try {
+    const {
+      detectPracticeWorklistIntent,
+    } = require("../services/practiceWorklistService");
+    if (detectPracticeWorklistIntent(text)) {
+      return createIntentResult({
+        intent: INTENTS.PRACTICE_WORKFLOW,
+        source: "rules",
+        nextAction: "practice_worklist",
+      });
+    }
+  } catch {
+    // keep classifying if worklist detector unavailable
   }
 
   // Vague follow-ups before greetings — dispatcher upgrades when history exists
@@ -1094,6 +1111,10 @@ Rules:
 - "duplicate this encounter" / "create a copy of this encounter" → WORKFLOW_ACTION with methodName duplicate_encounter (preview+confirm; shell only, not a chart clone).
 - "sign this encounter" / "Sign Notes for this patient" → WORKFLOW_ACTION with methodName sign_encounter_notes (encounter-level is_signed_notes; NOT clinical Final / NoteEditor signature).
 - Free-form "draft a soap note" without sticky digest → NOTE.
+- "Create / Generate / Prepare / Convert / Genreate (typo) an IMC Consult Note" (with or without pasted clinical text) → WORKFLOW_ACTION with methodName save_encounter_clinical_note_draft. NEVER PRACTICE_WORKFLOW / BULK_ACTION / ENCOUNTER_LIST merely because the paste contains "patient", "encounter", "unassigned", "consult", or "generate".
+- "Summarize this clinical document into an IMC Consult Note" → same draft method (not note retrieval, not worklist).
+- "Provide me a list of patients for 12/02/2026" / "show today's unassigned encounters" → PRACTICE_WORKFLOW.
+- "Show me the patient's existing consultation note" → NOTE / clinical note retrieval (not create draft, not worklist).
 - "encounter list" / "visit history" for a selected patient → ENCOUNTER_LIST, never GENERAL.
 - "show today's encounters" / "today encounters assigned to me" / "my encounters today" / "my patients today" / "my unseen encounters" / "unsigned notes" without a patient → PRACTICE_WORKFLOW (me/my = authenticated actor only).
 - Medical terms alone do NOT imply CLINICAL_QA without a patient ask.

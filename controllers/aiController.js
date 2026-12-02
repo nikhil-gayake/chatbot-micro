@@ -96,6 +96,122 @@ const {
 const CREATE_NOTE_NEED_PATIENT_MSG =
   "Please select a patient first before creating a clinical note. " +
   "I will not create a note from pasted clinical content alone.";
+
+/**
+ * Global Chat note-generation assist: recover pasted clinical text, extract
+ * unverified identity hints, and run authorized practice patient lookup.
+ * Never auto-binds patient context / never treats CSN as encounter IDs.
+ */
+async function buildCreateNoteNeedPatientAssist({
+  pool,
+  practiceId,
+  prompt,
+  history = [],
+} = {}) {
+  const base = {
+    message: CREATE_NOTE_NEED_PATIENT_MSG,
+    options: null,
+    hints: null,
+  };
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+      collectClinicalFactsFromPromptAndHistory,
+      extractIdentityHintsFromClinicalText,
+      buildPatientLookupQueryFromClinicalHints,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    const { findPatients } = require("../utils/patientSearch");
+
+    if (
+      !detectSaveClinicalNoteDraftIntent(prompt) ||
+      !pool ||
+      !practiceId
+    ) {
+      return base;
+    }
+
+    const facts = collectClinicalFactsFromPromptAndHistory(prompt, history);
+    const hints = extractIdentityHintsFromClinicalText(facts || prompt);
+    if (!hints) {
+      return {
+        message:
+          "I recognized a request to generate a clinical note from the supplied text. " +
+          "Please select the intended patient and encounter in Tia before I create a draft. " +
+          "I will not save against an unverified chart.",
+        options: null,
+        hints: null,
+      };
+    }
+
+    const identityBits = [];
+    if (hints.fullName) identityBits.push(hints.fullName);
+    if (hints.dob) identityBits.push(`DOB ${hints.dob}`);
+    if (hints.mrn) identityBits.push(`MRN ${hints.mrn}`);
+    const identityLabel = identityBits.join(", ");
+
+    const query = buildPatientLookupQueryFromClinicalHints(hints);
+    let results = [];
+    if (query) {
+      try {
+        results = await findPatients(pool, query, practiceId);
+      } catch {
+        results = [];
+      }
+    }
+
+    if (results.length === 1) {
+      return {
+        message:
+          `I recognized a request to generate an IMC/clinical consult note. ` +
+          `The supplied document appears to identify ${identityLabel || "a patient"}. ` +
+          `I found a matching patient in your practice, but I will not automatically switch context or save a note. ` +
+          `Please select/verify this patient and the intended encounter, then confirm the draft preview.`,
+        options: mapPatientSearchOptions(results),
+        hints,
+      };
+    }
+    if (results.length > 1) {
+      return {
+        message:
+          `I recognized a request to generate an IMC/clinical consult note. ` +
+          `The supplied document appears to identify ${identityLabel || "a patient"}. ` +
+          `Multiple practice patients match those identifiers — please select the intended patient and encounter. ` +
+          `I will not create a note until you verify the chart.`,
+        options: mapPatientSearchOptions(results),
+        hints,
+      };
+    }
+
+    return {
+      message:
+        `I recognized a request to generate an IMC/clinical consult note` +
+        (identityLabel ? ` (document identifies ${identityLabel})` : "") +
+        `. I could not verify that patient in your practice from those identifiers alone. ` +
+        `Please select the correct patient and encounter in Tia. I will not save against an unverified chart.`,
+      options: null,
+      hints,
+    };
+  } catch {
+    return base;
+  }
+}
+
+function isCreateClinicalNoteDraftRequest(prompt, classification = null) {
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    return Boolean(
+      detectSaveClinicalNoteDraftIntent(prompt) ||
+        classification?.methodName === "save_encounter_clinical_note_draft",
+    );
+  } catch {
+    return (
+      classification?.methodName === "save_encounter_clinical_note_draft"
+    );
+  }
+}
+
 const {
   handleSupportedWorkflowAction,
 } = require("../handlers/actionHandler");
@@ -336,11 +452,31 @@ async function dispatchToHandler({
     }
   }
 
-  // Phase 1 — practice worklists (read-only, no patient chart)
-  if (
+  // Clinical note generation must never fall into practice worklist / bulk
+  // review — even if Gemini mislabeled the turn because the paste mentioned
+  // "unassigned" / "encounter" / "patient".
+  if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
+    if (!hasAuthorizedPatientScope(clinicalContext)) {
+      const assist = await buildCreateNoteNeedPatientAssist({
+        pool,
+        practiceId: clinicalContext?.practiceId || null,
+        prompt,
+        history,
+      });
+      return assist.message;
+    }
+    // Patient-bound: continue into WORKFLOW_ACTION / ActionGateway path below
+    // by forcing classification onto the draft method.
+    if (classification) {
+      classification.intent = INTENTS.WORKFLOW_ACTION;
+      classification.methodName = "save_encounter_clinical_note_draft";
+      classification.nextAction = "route_method";
+    }
+  } else if (
     classification?.intent === INTENTS.PRACTICE_WORKFLOW ||
     intent === INTENTS.PRACTICE_WORKFLOW
   ) {
+    // Phase 1 — practice worklists (read-only, no patient chart)
     if (!practiceBound) {
       return "Practice authorization is required for worklist requests. No patient chart was loaded.";
     }
@@ -369,32 +505,38 @@ async function dispatchToHandler({
 
   // Phase 2.1–2.5 — practice bulk mark-seen, Sidelist, assign, medical codes, summary extract
   const wantsBulkSidelist =
-    detectBulkSidelistWriteIntent(prompt) ||
-    detectBulkSidelistReviewIntent(prompt) ||
-    classification?.methodName === "bulk_update_encounter_sidelist" ||
-    classification?.methodName === "bulk_review_encounter_sidelist";
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+    (detectBulkSidelistWriteIntent(prompt) ||
+      detectBulkSidelistReviewIntent(prompt) ||
+      classification?.methodName === "bulk_update_encounter_sidelist" ||
+      classification?.methodName === "bulk_review_encounter_sidelist");
   const wantsBulkAssign =
-    detectBulkAssignProviderIntent(prompt) ||
-    detectBulkAssignReviewIntent(prompt) ||
-    classification?.methodName === "bulk_assign_encounter_provider" ||
-    classification?.methodName === "bulk_review_assignable_encounters";
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+    (detectBulkAssignProviderIntent(prompt) ||
+      detectBulkAssignReviewIntent(prompt) ||
+      classification?.methodName === "bulk_assign_encounter_provider" ||
+      classification?.methodName === "bulk_review_assignable_encounters");
   const wantsBulkCodes =
-    detectBulkMedicalCodesIntent(prompt) ||
-    classification?.methodName === "bulk_get_encounter_medical_codes";
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+    (detectBulkMedicalCodesIntent(prompt) ||
+      classification?.methodName === "bulk_get_encounter_medical_codes");
   const wantsBulkExtract =
-    detectBulkClinicalSummaryExtractionIntent(prompt) ||
-    classification?.methodName === "bulk_extract_clinical_facts_from_summaries";
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+    (detectBulkClinicalSummaryExtractionIntent(prompt) ||
+      classification?.methodName === "bulk_extract_clinical_facts_from_summaries");
   const wantsBulkSeen =
-    detectBulkMarkSeenIntent(prompt) ||
-    classification?.methodName === "bulk_mark_encounters_seen";
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+    (detectBulkMarkSeenIntent(prompt) ||
+      classification?.methodName === "bulk_mark_encounters_seen");
   if (
-    classification?.intent === INTENTS.BULK_ACTION ||
-    intent === INTENTS.BULK_ACTION ||
-    wantsBulkSeen ||
-    wantsBulkSidelist ||
-    wantsBulkAssign ||
-    wantsBulkCodes ||
-    wantsBulkExtract
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+    (classification?.intent === INTENTS.BULK_ACTION ||
+      intent === INTENTS.BULK_ACTION ||
+      wantsBulkSeen ||
+      wantsBulkSidelist ||
+      wantsBulkAssign ||
+      wantsBulkCodes ||
+      wantsBulkExtract)
   ) {
     if (!practiceBound) {
       return "Practice authorization is required for bulk practice actions. No chart update was performed.";
@@ -602,18 +744,14 @@ async function dispatchToHandler({
   // lastWorklistCollection, and bulk actions stay patient-scoped.
   if (intent === INTENTS.ENCOUNTER_LIST) {
     if (!hasAuthorizedPatientScope(clinicalContext)) {
-      try {
-        const {
-          detectSaveClinicalNoteDraftIntent,
-        } = require("../services/actions/clinicalNoteDraftAction");
-        if (
-          detectSaveClinicalNoteDraftIntent(prompt) ||
-          classification?.methodName === "save_encounter_clinical_note_draft"
-        ) {
-          return CREATE_NOTE_NEED_PATIENT_MSG;
-        }
-      } catch {
-        /* fall through to encounter-list copy */
+      if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
+        const assist = await buildCreateNoteNeedPatientAssist({
+          pool,
+          practiceId: clinicalContext?.practiceId || null,
+          prompt,
+          history,
+        });
+        return assist.message;
       }
       return NO_PATIENT_MESSAGE;
     }
@@ -1943,31 +2081,24 @@ const generateWithHistory = async (req, res) => {
             if (!savedUserNeedPatient) return sessionNotFound(res);
 
             let needPatientMsg = NO_PATIENT_MESSAGE;
-            try {
-              const {
-                detectSaveClinicalNoteDraftIntent,
-              } = require("../services/actions/clinicalNoteDraftAction");
-              if (
-                detectSaveClinicalNoteDraftIntent(prompt) ||
-                classification?.methodName ===
-                  "save_encounter_clinical_note_draft"
-              ) {
-                needPatientMsg = CREATE_NOTE_NEED_PATIENT_MSG;
-              } else if (
-                namedBindAttempted &&
-                allowsNamedPatientClinicalBind(classification.intent)
-              ) {
-                needPatientMsg =
-                  "Please select a patient first, or include the patient's name (e.g. Last, First) in your request.";
-              }
-            } catch {
-              if (
-                namedBindAttempted &&
-                allowsNamedPatientClinicalBind(classification.intent)
-              ) {
-                needPatientMsg =
-                  "Please select a patient first, or include the patient's name (e.g. Last, First) in your request.";
-              }
+            let needPatientOptions = null;
+            if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
+              const assist = await buildCreateNoteNeedPatientAssist({
+                pool,
+                practiceId,
+                prompt,
+                history: historyForClassify.length
+                  ? historyForClassify
+                  : session.history || [],
+              });
+              needPatientMsg = assist.message;
+              needPatientOptions = assist.options;
+            } else if (
+              namedBindAttempted &&
+              allowsNamedPatientClinicalBind(classification.intent)
+            ) {
+              needPatientMsg =
+                "Please select a patient first, or include the patient's name (e.g. Last, First) in your request.";
             }
             const savedAssistantNeed = await saveOwnedChatMessage({
               sessionId: dbSessionId,
@@ -2016,6 +2147,11 @@ const generateWithHistory = async (req, res) => {
               contextEpoch: activeEpoch,
               sessionContext: activeSessionContext,
               intent: classification.intent,
+              actionRequested: Boolean(
+                isCreateClinicalNoteDraftRequest(prompt, classification),
+              ),
+              executed: false,
+              ...(needPatientOptions ? { options: needPatientOptions } : {}),
             });
           }
         }
@@ -2351,6 +2487,28 @@ const generateWithHistory = async (req, res) => {
     }
 
     // PRACTICE_WORKFLOW without patient — durable PRACTICE session + read-only worklist
+    // Never dump a worklist when the clinician asked to generate an IMC/clinical note.
+    if (
+      classification.intent === INTENTS.PRACTICE_WORKFLOW &&
+      !patientId &&
+      isCreateClinicalNoteDraftRequest(prompt, classification)
+    ) {
+      const assist = await buildCreateNoteNeedPatientAssist({
+        pool,
+        practiceId,
+        prompt,
+        history: historyForClassify,
+      });
+      return res.json({
+        success: true,
+        result: assist.message,
+        intent: INTENTS.WORKFLOW_ACTION,
+        riskLevel: classification.riskLevel || "R1",
+        actionRequested: true,
+        executed: false,
+        ...(assist.options ? { options: assist.options } : {}),
+      });
+    }
     if (classification.intent === INTENTS.PRACTICE_WORKFLOW && !patientId) {
       const newSessionId = randomUUID();
       const newSessionEpoch = initialEpoch();
@@ -2451,6 +2609,33 @@ const generateWithHistory = async (req, res) => {
     }
 
     // BULK_ACTION without patient — durable PRACTICE session + bulk preview/review
+    // Note-generation must never fall into bulk assign/worklist review.
+    if (
+      isCreateClinicalNoteDraftRequest(prompt, classification) &&
+      !patientId &&
+      (classification.intent === INTENTS.BULK_ACTION ||
+        detectBulkMarkSeenIntent(prompt) ||
+        detectBulkSidelistIntent(prompt) ||
+        detectBulkAssignIntent(prompt) ||
+        detectBulkMedicalCodesIntent(prompt) ||
+        detectBulkClinicalSummaryExtractionIntent(prompt))
+    ) {
+      const assist = await buildCreateNoteNeedPatientAssist({
+        pool,
+        practiceId,
+        prompt,
+        history: historyForClassify,
+      });
+      return res.json({
+        success: true,
+        result: assist.message,
+        intent: INTENTS.WORKFLOW_ACTION,
+        riskLevel: classification.riskLevel || "R1",
+        actionRequested: true,
+        executed: false,
+        ...(assist.options ? { options: assist.options } : {}),
+      });
+    }
     if (
       (classification.intent === INTENTS.BULK_ACTION ||
         detectBulkMarkSeenIntent(prompt) ||
@@ -2618,18 +2803,16 @@ const generateWithHistory = async (req, res) => {
       !selectedPatientId
     ) {
       let workflowRefuse = buildWorkflowActionResponse(classification);
-      try {
-        const {
-          detectSaveClinicalNoteDraftIntent,
-        } = require("../services/actions/clinicalNoteDraftAction");
-        if (
-          detectSaveClinicalNoteDraftIntent(prompt) ||
-          classification?.methodName === "save_encounter_clinical_note_draft"
-        ) {
-          workflowRefuse = CREATE_NOTE_NEED_PATIENT_MSG;
-        }
-      } catch {
-        /* keep generic workflow refuse */
+      let assistOptions = null;
+      if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
+        const assist = await buildCreateNoteNeedPatientAssist({
+          pool,
+          practiceId,
+          prompt,
+          history: historyForClassify,
+        });
+        workflowRefuse = assist.message;
+        assistOptions = assist.options;
       }
       logInfo("chat.refuse.no_patient", {
         intent: classification.intent,
@@ -2643,6 +2826,7 @@ const generateWithHistory = async (req, res) => {
         riskLevel: classification.riskLevel,
         actionRequested: true,
         executed: false,
+        ...(assistOptions ? { options: assistOptions } : {}),
       });
     }
 
@@ -2664,21 +2848,19 @@ const generateWithHistory = async (req, res) => {
         classification.retrievalScope !== "patient_search"
       ) {
         let askMsg = NO_PATIENT_MESSAGE;
-        try {
-          const {
-            detectSaveClinicalNoteDraftIntent,
-          } = require("../services/actions/clinicalNoteDraftAction");
-          if (
-            detectSaveClinicalNoteDraftIntent(prompt) ||
-            classification?.methodName === "save_encounter_clinical_note_draft"
-          ) {
-            askMsg = CREATE_NOTE_NEED_PATIENT_MSG;
-          } else if (classification.intent === INTENTS.NOTE) {
-            askMsg =
-              "Please select a patient first before working with clinical notes.";
-          }
-        } catch {
-          /* keep encounter-list default */
+        let askOptions = null;
+        if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
+          const assist = await buildCreateNoteNeedPatientAssist({
+            pool,
+            practiceId,
+            prompt,
+            history: historyForClassify,
+          });
+          askMsg = assist.message;
+          askOptions = assist.options;
+        } else if (classification.intent === INTENTS.NOTE) {
+          askMsg =
+            "Please select a patient first before working with clinical notes.";
         }
         logInfo("chat.refuse.no_patient", {
           intent: classification.intent,
@@ -2690,6 +2872,11 @@ const generateWithHistory = async (req, res) => {
           result: askMsg,
           intent: classification.intent,
           riskLevel: classification.riskLevel,
+          actionRequested: Boolean(
+            isCreateClinicalNoteDraftRequest(prompt, classification),
+          ),
+          executed: false,
+          ...(askOptions ? { options: askOptions } : {}),
         });
       }
     }

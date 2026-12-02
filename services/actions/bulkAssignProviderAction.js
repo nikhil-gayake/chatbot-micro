@@ -225,6 +225,17 @@ function detectBulkAssignReviewIntent(prompt) {
   if (!lower) return null;
   if (mentionsUnassign(lower) || mentionsResidentAssign(lower)) return null;
 
+  // Pasted clinical docs + "Generate IMC consult note" often include
+  // "unassigned" / "show list" chrome — never steal note-generation turns.
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+    } = require("./clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
+  } catch {
+    // continue if draft detector unavailable
+  }
+
   const isReview =
     /\b(show|list|display|which|what)\b/.test(lower) ||
     /\bhow\s+many\b/.test(lower) ||

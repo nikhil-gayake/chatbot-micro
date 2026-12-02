@@ -362,6 +362,33 @@ function detectPracticeWorklistIntent(prompt) {
     .trim();
   if (!lower) return null;
 
+  // Clinical note generation (IMC consult / create from paste) must never
+  // become a practice worklist query — pasted notes often contain "patient",
+  // "encounter", "unassigned", "want", or "looking".
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+      looksLikeRawClinicalPaste,
+    } = require("./actions/clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
+
+    // Large clinical pastes are not worklist asks unless the instruction
+    // focus (head/tail lines) clearly requests a list/show/count worklist.
+    if (looksLikeRawClinicalPaste(prompt) && prompt.length >= 280) {
+      const focus = `${lower.slice(0, 220)}\n${lower.slice(-220)}`;
+      const explicitWorklistAsk =
+        /\b(show|list|display|how many|count|provide|get|find)\b.{0,60}\b(encounters?|patients?|worklist|unassigned|unseen|unsigned|sidelist)\b/.test(
+          focus,
+        ) ||
+        /\b(today'?s?\s+(?:encounters?|patients?)|my\s+worklist|patients?\s+scheduled|unassigned\s+encounters?)\b/.test(
+          focus,
+        );
+      if (!explicitWorklistAsk) return null;
+    }
+  } catch {
+    // continue if draft detector unavailable
+  }
+
   const worklistNoun =
     /\b(today'?s?\s+encounters?|encounters?\s+today|today\s+encounters?|unseen|unsigned|unassigned|sidelist|sidelisted|worklist|patients?\s+scheduled|scheduled\s+today|assign(?:ed)?\s+to\s+me|under my name|my\s+(?:encounters?|patients?|worklist)|(?:encounters?|patients?)\s+assign(?:ed)?\s+to\s+me|(?:physician|provider|doctor)\s+is\s+me|today'?s?\s+patients?|patients?\s+today)\b/.test(
       lower,
@@ -372,6 +399,10 @@ function detectPracticeWorklistIntent(prompt) {
       )) ||
     // "encounters for november 25" / "all 25 nov encounter list"
     (/\bencounters?\b/.test(lower) && promptHasDateCue(lower)) ||
+    // "Provide me a list of patients for 12/02/2026"
+    (/\bpatients?\b/.test(lower) &&
+      /\b(list|show|provide|display|get|find)\b/.test(lower) &&
+      promptHasDateCue(lower)) ||
     (/\bnotes?\b/.test(lower) &&
       /\b(unsigned|pending|waiting for signature|without|no notes?)\b/.test(
         lower,
