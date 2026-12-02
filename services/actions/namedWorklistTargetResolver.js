@@ -12,8 +12,21 @@ const {
   extractPatientQueryDeterministic,
   hasPatientSearchCriteria,
 } = require("../../utils/patientSearch");
-const { extractUuids } = require("./encounterTargetResolver");
+const { extractUuids, extractDates } = require("./encounterTargetResolver");
 const { logInfo } = require("../../utils/safeLog");
+
+function normalizeDosYmd(value) {
+  const s = String(value || "").trim();
+  if (!s) return null;
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const slashIso = s.match(/^(\d{4})[\/.](\d{1,2})[\/.](\d{1,2})$/);
+  if (slashIso) {
+    return `${slashIso[1]}-${String(slashIso[2]).padStart(2, "0")}-${String(slashIso[3]).padStart(2, "0")}`;
+  }
+  const parsed = extractDates(s);
+  return parsed[0] || null;
+}
 
 const UUID_RE =
   /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/i;
@@ -173,15 +186,45 @@ function matchNamedPatientInWorklistItems(items, query = {}) {
   const list = Array.isArray(items) ? items : [];
   const name = query.name || query.patientName || null;
   const mrn = query.mrn || null;
+  const dos = normalizeDosYmd(query.dos || query.dateOfService || null);
   if (!name && !mrn) {
     return { status: "none", matches: [], query };
   }
 
-  const matches = list.filter((item) => {
+  let matches = list.filter((item) => {
     if (mrn && mrnMatch(item.mrn, mrn)) return true;
     if (name && namesMatch(item.patientName, name)) return true;
     return false;
   });
+
+  // Patient + DOS → prefer the unique same-day encounter (never latest fallback)
+  if (dos && matches.length) {
+    const sameDay = matches.filter(
+      (item) => normalizeDosYmd(item.dateOfService) === dos,
+    );
+    if (sameDay.length === 1) {
+      return {
+        status: "unique",
+        match: sameDay[0],
+        matches: sameDay,
+        query: { ...query, dos },
+      };
+    }
+    if (sameDay.length > 1) {
+      return {
+        status: "ambiguous",
+        matches: sameDay,
+        query: { ...query, dos },
+      };
+    }
+    // Named patient found but no encounter on that DOS
+    return {
+      status: "none",
+      matches: [],
+      query: { ...query, dos },
+      reason: "no_encounter_on_dos",
+    };
+  }
 
   if (!matches.length) return { status: "none", matches: [], query };
 
@@ -246,6 +289,12 @@ function resolveNamedWorklistTarget({
       encounterId: null,
       extracted,
     };
+  }
+
+  // Attach DOS from prompt when present (patient + DOS → unique encounter)
+  const promptDates = extractDates(text);
+  if (promptDates.length === 1) {
+    extracted.dos = promptDates[0];
   }
 
   const items = [

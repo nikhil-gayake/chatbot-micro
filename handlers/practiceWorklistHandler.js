@@ -117,6 +117,42 @@ function defaultPatientScopedFilters() {
 }
 
 /**
+ * When forcePatientScope falls back to defaults, still honor an explicit DOS
+ * in the prompt (ISO / unambiguous DD-MM-YYYY). Never silently drop the date
+ * and return the full patient encounter list.
+ */
+function applyExplicitDosFromPrompt(filters, prompt) {
+  if (!filters || typeof filters !== "object") return filters;
+  try {
+    const {
+      parseWorklistDateExpression,
+    } = require("../services/practiceWorklistService");
+    const parsed = parseWorklistDateExpression(prompt);
+    if (parsed?.status === "resolved" && parsed.dos) {
+      return {
+        ...filters,
+        dos: parsed.dos,
+        dateFrom: null,
+        dateTo: null,
+        dateError: null,
+      };
+    }
+    if (parsed?.status === "ambiguous" || parsed?.status === "invalid") {
+      return {
+        ...filters,
+        dos: null,
+        dateFrom: null,
+        dateTo: null,
+        dateError: parsed.message || "Please clarify the date.",
+      };
+    }
+  } catch {
+    /* keep filters */
+  }
+  return filters;
+}
+
+/**
  * Handle PRACTICE_WORKFLOW intents: read-only practice worklists.
  * Never performs clinical writes.
  *
@@ -160,12 +196,15 @@ async function handlePracticeWorklist({
   let filterProvenance = resolvedTurn?.provenance || null;
 
   // Patient-scoped encounter list with no prior collection still needs filters.
+  // Explicit DOS in the prompt must still apply — never undated full list.
   if (
     !resolvedFilters &&
     (forcePatientScope || isPatientScopedEncounterListPrompt(prompt))
   ) {
-    resolvedFilters =
-      detectPracticeWorklistIntent(prompt) || defaultPatientScopedFilters();
+    resolvedFilters = applyExplicitDosFromPrompt(
+      detectPracticeWorklistIntent(prompt) || defaultPatientScopedFilters(),
+      prompt,
+    );
     filterProvenance = null;
   }
 
@@ -256,11 +295,14 @@ async function handlePracticeWorklist({
     !method.writeCapable;
 
   if (!isPracticeMethod) {
-    const detected =
+    const detectedRaw =
       detectPracticeWorklistIntent(prompt) ||
       (forcePatientScope || isPatientScopedEncounterListPrompt(prompt)
         ? defaultPatientScopedFilters()
         : null);
+    const detected = detectedRaw
+      ? applyExplicitDosFromPrompt(detectedRaw, prompt)
+      : null;
     if (!detected) {
       return {
         message:
@@ -273,9 +315,11 @@ async function handlePracticeWorklist({
     }
 
     try {
-      const directFilters =
+      const directFilters = applyExplicitDosFromPrompt(
         resolveWorklistFilters(prompt, previousFilter, { priorTotal }) ||
-        detected;
+          detected,
+        prompt,
+      );
       const scoped = bindActivePatientScope(
         directFilters,
         clinicalContext,

@@ -579,6 +579,28 @@ function classifyIntentDeterministic(prompt) {
     // keep classifying if note-draft detector unavailable
   }
 
+  // Conversational encounter context bind — never WORKFLOW_ACTION / chart write
+  try {
+    const {
+      detectSelectEncounterIntent,
+      isExplicitPracticeWideDosListPrompt,
+    } = require("../services/actions/encounterTargetResolver");
+    if (
+      detectSelectEncounterIntent(text) &&
+      !isExplicitPracticeWideDosListPrompt(text)
+    ) {
+      return createIntentResult({
+        intent: INTENTS.CLINICAL_QA,
+        source: "rules",
+        nextAction: "retrieve_chart",
+        reason: "encounter context selection",
+        confidence: 0.95,
+      });
+    }
+  } catch {
+    // keep classifying if select-encounter detector unavailable
+  }
+
   // Practice bulk writes before single-encounter workflow keywords
   try {
     const {
@@ -1111,10 +1133,16 @@ Rules:
 - "duplicate this encounter" / "create a copy of this encounter" → WORKFLOW_ACTION with methodName duplicate_encounter (preview+confirm; shell only, not a chart clone).
 - "sign this encounter" / "Sign Notes for this patient" → WORKFLOW_ACTION with methodName sign_encounter_notes (encounter-level is_signed_notes; NOT clinical Final / NoteEditor signature).
 - Free-form "draft a soap note" without sticky digest → NOTE.
-- "Create / Generate / Prepare / Convert / Genreate (typo) an IMC Consult Note" (with or without pasted clinical text) → WORKFLOW_ACTION with methodName save_encounter_clinical_note_draft. NEVER PRACTICE_WORKFLOW / BULK_ACTION / ENCOUNTER_LIST merely because the paste contains "patient", "encounter", "unassigned", "consult", or "generate".
-- "Summarize this clinical document into an IMC Consult Note" → same draft method (not note retrieval, not worklist).
+- "Create / Generate / Prepare / Convert / Genreate (typo) an IMC Consult Note" (with or without pasted clinical text, including "for this patient") → WORKFLOW_ACTION with methodName save_encounter_clinical_note_draft. NEVER PRACTICE_WORKFLOW / BULK_ACTION / ENCOUNTER_LIST / extract_clinical_facts_from_summaries merely because the paste contains "patient", "encounter", "medications", "labs", "what", "show", "consult", or "generate".
+- "Summarize this clinical document into an IMC Consult Note" → same draft method (not note retrieval, not worklist, not summarized-note extraction).
+- "extract medications from this summarized note" → WORKFLOW_ACTION / CLINICAL_READ with methodName extract_clinical_facts_from_summaries (existing note only — never for Generate IMC).
 - "Provide me a list of patients for 12/02/2026" / "show today's unassigned encounters" → PRACTICE_WORKFLOW.
 - "Show me the patient's existing consultation note" → NOTE / clinical note retrieval (not create draft, not worklist).
+- "patient Walter Lashar DOS 2026-12-03" after a note-create ask → continue save_encounter_clinical_note_draft with that patient/encounter (not extraction).
+- "Select this DOS 2026-12-01" when a patient is already selected → encounter bind for THAT patient only (never PRACTICE_WORKFLOW / practice-wide list / WORKFLOW_ACTION write).
+- "Select this encounter" / "select this one" / "use this encounter" / "work with this encounter" / "open this encounter in Tia" → CLINICAL_QA (session encounter-context bind only). NEVER WORKFLOW_ACTION / CLINICAL_ACTION / ActionGateway / chart write refuse. Not PRACTICE_WORKFLOW.
+- "Use Madison Hill's encounter from December 1" → same encounter-context bind (patient-scoped), not a practice worklist.
+- "Show all patients for DOS 2026-12-01" / "Provide me a list of patients for 2026-12-02" → PRACTICE_WORKFLOW.
 - "encounter list" / "visit history" for a selected patient → ENCOUNTER_LIST, never GENERAL.
 - "show today's encounters" / "today encounters assigned to me" / "my encounters today" / "my patients today" / "my unseen encounters" / "unsigned notes" without a patient → PRACTICE_WORKFLOW (me/my = authenticated actor only).
 - Medical terms alone do NOT imply CLINICAL_QA without a patient ask.
@@ -1273,6 +1301,35 @@ async function classifyIntent(prompt, options = {}) {
       methodName: null,
       methodPayload: null,
     });
+  }
+
+  // Conversational encounter context bind must never stay WORKFLOW_ACTION even
+  // when Gemini labels "select this encounter" / "select DOS …" as a write.
+  try {
+    const {
+      detectSelectEncounterIntent,
+      isExplicitPracticeWideDosListPrompt,
+    } = require("../services/actions/encounterTargetResolver");
+    if (
+      detectSelectEncounterIntent(prompt) &&
+      !isExplicitPracticeWideDosListPrompt(prompt)
+    ) {
+      return createIntentResult({
+        intent: INTENTS.CLINICAL_QA,
+        confidence: 0.95,
+        reason: "encounter context selection",
+        ambiguous: false,
+        source:
+          result.source === "gemini"
+            ? "gemini+encounter_selection"
+            : "rules",
+        nextAction: "retrieve_chart",
+        methodName: null,
+        methodPayload: null,
+      });
+    }
+  } catch {
+    // keep Gemini / prior result if detector unavailable
   }
 
   // Do not soft-fallback away from a clear WORKFLOW_ACTION / CLINICAL_ACTION

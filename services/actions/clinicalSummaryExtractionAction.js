@@ -185,6 +185,16 @@ function detectClinicalSummaryExtractionIntent(prompt) {
     .toLowerCase()
     .trim();
   if (!lower) return null;
+  // IMC / clinical note CREATE from pasted text must never become summarized-
+  // note extraction — pastes often contain "medications", "labs", "what", "show".
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+    } = require("./clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
+  } catch {
+    /* continue if draft detector unavailable */
+  }
   if (isChartWriteIntent(lower)) return null;
   if (isCodingExtractionIntent(lower)) return null;
   if (!mentionsExtractionLanguage(lower)) return null;
@@ -213,6 +223,14 @@ function detectBulkClinicalSummaryExtractionIntent(prompt) {
     .toLowerCase()
     .trim();
   if (!lower) return null;
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+    } = require("./clinicalNoteDraftAction");
+    if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
+  } catch {
+    /* continue if draft detector unavailable */
+  }
   if (isChartWriteIntent(lower)) return null;
   if (isCodingExtractionIntent(lower)) return null;
   if (!mentionsExtractionLanguage(lower)) return null;
@@ -838,13 +856,31 @@ async function runPatientClinicalSummaryExtraction(
 
   let eid = encounterId ? String(encounterId) : null;
   if (!eid) {
+    let encounters = [];
+    try {
+      const {
+        listPatientEncounters,
+      } = require("../encounterService");
+      encounters = await listPatientEncounters(pool, clinicalContext, {
+        limit: 25,
+      });
+    } catch {
+      encounters = [];
+    }
     const resolved = resolveEncounterTargetForWrite({
       clinicalContext,
       prompt: prompt || "",
       history,
-      encounters: [],
+      encounters,
     });
     eid = resolved?.encounterId || clinicalContext.encounterId || null;
+    if (!eid && resolved?.reason === "ambiguous_date") {
+      return {
+        ok: false,
+        message:
+          "Multiple encounters match that date of service. Provide the Encounter ID. No chart update was performed.",
+      };
+    }
   }
   if (!eid) {
     return {

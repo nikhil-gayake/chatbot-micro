@@ -212,6 +212,389 @@ function isCreateClinicalNoteDraftRequest(prompt, classification = null) {
   }
 }
 
+function formatEncounterSelectionConfirmation({
+  patientLabel = "Patient",
+  mrn = null,
+  encounterId,
+  dos,
+  visitStatus = null,
+  providerName = null,
+} = {}) {
+  const lines = [
+    `Selected encounter for ${patientLabel}.`,
+    "",
+    mrn ? `MRN: ${mrn}` : null,
+    `DOS: ${dos || "—"}`,
+    providerName ? `Provider: ${providerName}` : null,
+    visitStatus ? `Status: ${visitStatus}` : null,
+    "",
+    "Tia is now working with this encounter.",
+  ].filter((line) => line != null);
+  return lines.join("\n");
+}
+
+/**
+ * Conversational encounter selection ("select this encounter" / "select this DOS").
+ * Updates chatbot session context only — never a clinical chart write.
+ */
+async function resolveAndBindEncounterSelection({
+  pool,
+  clinicalContext,
+  practiceContext = null,
+  prompt,
+  history = [],
+  collectionRef = null,
+  lastResolvedEncounter = null,
+}) {
+  const {
+    detectSelectEncounterIntent,
+    resolvePatientEncounterByDos,
+    resolveReferencedEncounterCandidate,
+    extractUuids,
+  } = require("../services/actions/encounterTargetResolver");
+  const { listPatientEncounters } = require("../services/encounterService");
+  const {
+    readAuthorizedPatientDemographics,
+  } = require("../utils/patientFetch");
+  const {
+    loadAuthorizedEncounter,
+  } = require("../services/actions/encounterSeenAction");
+
+  const detected = detectSelectEncounterIntent(prompt);
+  if (!detected?.matched) {
+    return { handled: false };
+  }
+
+  if (!pool) {
+    return {
+      handled: true,
+      ok: false,
+      message:
+        "Encounter selection is temporarily unavailable. No chart update was performed.",
+    };
+  }
+
+  // Explicit date cue that failed to parse — never list all encounters
+  if (detected.dateError) {
+    return {
+      handled: true,
+      ok: false,
+      message: `${detected.dateError} No chart update was performed.`,
+    };
+  }
+
+  // Explicit UUID in the select prompt wins
+  const promptUuids = extractUuids(prompt);
+  let candidateEncounterId = null;
+  let candidatePatientId = clinicalContext?.patientId || null;
+
+  if (promptUuids.length === 1) {
+    candidateEncounterId = promptUuids[0];
+  } else if (promptUuids.length > 1) {
+    return {
+      handled: true,
+      ok: false,
+      message:
+        "Multiple Encounter IDs were provided. Please send exactly one Encounter ID to select.",
+    };
+  } else if (
+    (detected.mode === "dos" || detected.mode === "named") &&
+    detected.dos
+  ) {
+    // Named patient + DOS (e.g. "use Madison Hill's encounter from December 1")
+    if (detected.mode === "named" || !hasAuthorizedPatientScope(clinicalContext)) {
+      try {
+        const {
+          resolveNamedWorklistTarget,
+        } = require("../services/actions/namedWorklistTargetResolver");
+        const named = resolveNamedWorklistTarget({
+          prompt,
+          history,
+          collectionRef,
+          clinicalContext: practiceContext || clinicalContext,
+        });
+        if (named.status === "worklist_unique" && named.encounterId) {
+          candidateEncounterId = named.encounterId;
+          if (named.patientId) candidatePatientId = named.patientId;
+        } else if (named.status === "worklist_ambiguous") {
+          return {
+            handled: true,
+            ok: false,
+            message:
+              "Multiple encounters match that request. Please specify the Encounter ID or a unique DOS. " +
+              "I will not guess which visit to use.",
+            matches: named.matches || [],
+          };
+        }
+      } catch {
+        /* fall through to active-patient DOS bind */
+      }
+    }
+
+    if (!candidateEncounterId) {
+      if (!hasAuthorizedPatientScope(clinicalContext)) {
+        return {
+          handled: true,
+          ok: false,
+          message:
+            "Please select a patient first, then choose a date of service for that patient's encounter. " +
+            "A DOS alone is not a practice-wide encounter selection.",
+        };
+      }
+      let encounters = [];
+      try {
+        encounters = await listPatientEncounters(pool, clinicalContext, {
+          limit: 50,
+        });
+      } catch (err) {
+        return {
+          handled: true,
+          ok: false,
+          message:
+            err?.message ||
+            "Unable to load this patient's encounters. No chart update was performed.",
+        };
+      }
+      const byDos = resolvePatientEncounterByDos({
+        encounters,
+        dos: detected.dos,
+        patientLabel: "the selected patient",
+      });
+      if (byDos.status === "unique") {
+        candidateEncounterId = byDos.encounterId;
+      } else {
+        return {
+          handled: true,
+          ok: false,
+          status: byDos.status,
+          message: byDos.message,
+          matches: byDos.matches || [],
+        };
+      }
+    }
+  } else {
+    // "select this encounter" / "select this one"
+    const ref = resolveReferencedEncounterCandidate({
+      history,
+      collectionRef,
+      lastResolvedEncounter,
+      activePatientId: clinicalContext?.patientId || null,
+    });
+    if (ref.status === "unique") {
+      candidateEncounterId = ref.encounterId;
+      if (ref.patientId) candidatePatientId = ref.patientId;
+    } else if (ref.status === "ambiguous") {
+      return {
+        handled: true,
+        ok: false,
+        message:
+          "Multiple encounters are available. Please specify the Encounter ID or DOS (YYYY-MM-DD) to select. " +
+          "I will not guess which visit to use.",
+        matches: ref.matches || [],
+      };
+    } else {
+      return {
+        handled: true,
+        ok: false,
+        message:
+          "I do not have a recently resolved encounter to select. " +
+          "Ask for this patient's encounters first, or provide the Encounter ID / DOS.",
+      };
+    }
+  }
+
+  if (!candidateEncounterId) {
+    return {
+      handled: true,
+      ok: false,
+      message:
+        "I could not resolve which encounter to select. Please provide the Encounter ID or a unique DOS.",
+    };
+  }
+
+  // Authorize: encounter must belong to patient + practice (DB source of truth)
+  let bindPatientId = candidatePatientId;
+  if (!bindPatientId && practiceContext?.practiceId) {
+    try {
+      const {
+        resolvePatientIdFromPracticeEncounter,
+      } = require("../services/clinicalContextService");
+      bindPatientId = await resolvePatientIdFromPracticeEncounter(
+        pool,
+        candidateEncounterId,
+        practiceContext.practiceId,
+      );
+    } catch {
+      bindPatientId = null;
+    }
+  }
+
+  if (!bindPatientId) {
+    return {
+      handled: true,
+      ok: false,
+      message:
+        "Please select a patient first before selecting an encounter. No chart update was performed.",
+    };
+  }
+
+  const authBase = hasAuthorizedPatientScope(clinicalContext)
+    ? clinicalContext
+    : await authorizePatientInContext(
+        pool,
+        practiceContext || clinicalContext,
+        bindPatientId,
+        { epoch: clinicalContext?.epoch || null, encounterId: null },
+      );
+
+  // Ensure patient matches active context when both present
+  if (
+    clinicalContext?.patientId &&
+    String(clinicalContext.patientId) !== String(bindPatientId)
+  ) {
+    // Allow switch only when the referenced candidate explicitly names that patient
+    // via trusted collection/history — still authorize before bind.
+  }
+
+  let encounter;
+  try {
+    const patientCtx =
+      String(authBase.patientId) === String(bindPatientId)
+        ? authBase
+        : await authorizePatientInContext(
+            pool,
+            practiceContext || clinicalContext,
+            bindPatientId,
+            { epoch: authBase.epoch || null, encounterId: null },
+          );
+    encounter = await loadAuthorizedEncounter(
+      pool,
+      patientCtx,
+      candidateEncounterId,
+    );
+  } catch (err) {
+    return {
+      handled: true,
+      ok: false,
+      message:
+        err?.message ||
+        "That encounter is not available in your authorized practice scope. No context was changed.",
+    };
+  }
+
+  const dos =
+    encounter?.date_of_service != null
+      ? String(encounter.date_of_service).slice(0, 10)
+      : null;
+
+  let demographics = null;
+  try {
+    const patientCtx = await authorizePatientInContext(
+      pool,
+      practiceContext || clinicalContext,
+      bindPatientId,
+      { epoch: authBase.epoch || null, encounterId: candidateEncounterId },
+    );
+    demographics = await readAuthorizedPatientDemographics(pool, patientCtx, {
+      recheckOwnership: false,
+    });
+  } catch {
+    demographics = null;
+  }
+
+  const patientLabel =
+    `${demographics?.first_name || ""} ${demographics?.last_name || ""}`.trim() ||
+    "the selected patient";
+
+  return {
+    handled: true,
+    ok: true,
+    encounterId: String(candidateEncounterId),
+    patientId: String(bindPatientId),
+    dos,
+    match: {
+      encounterId: String(candidateEncounterId),
+      patientId: String(bindPatientId),
+      dateOfService: dos,
+      visitStatus: encounter?.visit_status || null,
+      providerName: encounter?.provider_name || null,
+      mrn: demographics?.mrn || encounter?.mrn || null,
+    },
+    message: formatEncounterSelectionConfirmation({
+      patientLabel,
+      mrn: demographics?.mrn || encounter?.mrn || null,
+      encounterId: String(candidateEncounterId),
+      dos,
+      visitStatus: encounter?.visit_status || null,
+      providerName: encounter?.provider_name || null,
+    }),
+  };
+}
+
+/** @deprecated Use resolveAndBindEncounterSelection */
+async function resolveAndBindActivePatientDosSelection(args) {
+  return resolveAndBindEncounterSelection(args);
+}
+
+/**
+ * True when the current short turn looks like an encounter pick (DOS / UUID /
+ * patient+DOS) continuing a prior IMC/clinical note create request.
+ */
+function isPendingClinicalNoteDraftEncounterPick(prompt, history = []) {
+  try {
+    const {
+      detectSaveClinicalNoteDraftIntent,
+    } = require("../services/actions/clinicalNoteDraftAction");
+    const {
+      extractDates,
+      extractUuids,
+    } = require("../services/actions/encounterTargetResolver");
+    const {
+      extractPatientQueryDeterministic,
+      hasPatientSearchCriteria,
+    } = require("../utils/patientSearch");
+
+    if (detectSaveClinicalNoteDraftIntent(prompt)) return false;
+
+    const text = String(prompt || "").trim();
+    if (!text || text.length > 220) return false;
+
+    const hasDos = extractDates(text).length > 0;
+    const hasUuid = extractUuids(text).length === 1;
+    const hasNamed =
+      hasPatientSearchCriteria(extractPatientQueryDeterministic(text));
+    const looksLikePick =
+      hasDos ||
+      hasUuid ||
+      (hasNamed && /\b(dos|encounter|patient)\b/i.test(text));
+    if (!looksLikePick) return false;
+
+    const list = Array.isArray(history) ? history.slice(-10) : [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const turn = list[i];
+      if (!turn) continue;
+      const content = String(turn.content || "");
+      if (
+        turn.role === "user" &&
+        detectSaveClinicalNoteDraftIntent(content)
+      ) {
+        return true;
+      }
+      if (
+        turn.role === "assistant" &&
+        /create (?:a |the )?clinical note|create the note|IMC consult|unsigned DRAFT|encounter must be selected.*create the note|select(?:\/verify)? the intended patient and encounter/i.test(
+          content,
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const {
   handleSupportedWorkflowAction,
 } = require("../handlers/actionHandler");
@@ -384,6 +767,8 @@ async function dispatchToHandler({
   doctorPreferences = {},
   onSummaryEvidence = null,
   collectionRef = null,
+  lastResolvedEncounter = null,
+  practiceContext = null,
 }) {
   if (
     classification?.source === "demographics" &&
@@ -450,6 +835,70 @@ async function dispatchToHandler({
       });
       if (actionReply) return actionReply;
     }
+  }
+
+  // Encounter context selection ("select this encounter" / "select this DOS").
+  // Conversational bind only — never ActionGateway / clinical write refuse.
+  try {
+    const {
+      detectSelectEncounterIntent,
+      isExplicitPracticeWideDosListPrompt,
+    } = require("../services/actions/encounterTargetResolver");
+    if (
+      detectSelectEncounterIntent(prompt) &&
+      !isExplicitPracticeWideDosListPrompt(prompt) &&
+      !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+      !isPendingClinicalNoteDraftEncounterPick(prompt, history)
+    ) {
+      const selection = await resolveAndBindEncounterSelection({
+        pool,
+        clinicalContext,
+        practiceContext: practiceContext || clinicalContext,
+        prompt,
+        history,
+        collectionRef,
+        lastResolvedEncounter,
+      });
+      if (selection.handled) {
+        if (selection.ok && selection.encounterId) {
+          if (typeof onSummaryEvidence === "function") {
+            try {
+              onSummaryEvidence({
+                type: "encounter_selection",
+                encounterId: selection.encounterId,
+                patientId: selection.patientId || clinicalContext?.patientId || null,
+                dos: selection.dos || null,
+                match: selection.match || null,
+              });
+            } catch {
+              /* optional */
+            }
+          }
+        }
+        return selection.message;
+      }
+      // Matched selection intent but resolver declined — never write-refuse
+      return (
+        selection.message ||
+        "I could not resolve which encounter to select. Please provide the Encounter ID or a unique DOS. No chart update was performed."
+      );
+    }
+  } catch (err) {
+    try {
+      const {
+        detectSelectEncounterIntent,
+      } = require("../services/actions/encounterTargetResolver");
+      if (detectSelectEncounterIntent(prompt)) {
+        logError("chat.encounter_selection", err);
+        return (
+          "Encounter selection failed. No chart update was performed. " +
+          "Please provide the Encounter ID or a unique DOS."
+        );
+      }
+    } catch {
+      /* fall through */
+    }
+    /* fall through to normal routing */
   }
 
   // Clinical note generation must never fall into practice worklist / bulk
@@ -611,9 +1060,11 @@ async function dispatchToHandler({
     return buildBulkActionResponse();
   }
 
-  // Phase 2.5 — patient-bound clinical summary extraction (read-only)
+  // Phase 2.5 — patient-bound clinical summary extraction (read-only).
+  // Never steal IMC / clinical note generation (paste often looks like extract).
   if (
     patientBound &&
+    !isCreateClinicalNoteDraftRequest(prompt, classification) &&
     (detectClinicalSummaryExtractionIntent(prompt) ||
       classification?.methodName === "extract_clinical_facts_from_summaries")
   ) {
@@ -843,6 +1294,18 @@ async function dispatchToHandler({
 async function dispatchWithClinicalAnswerCache(options) {
   const { pool, clinicalContext, prompt, history,
     classification, doctorPreferences } = options;
+  // Encounter context selection must see full history / collectionRef —
+  // never strip history via the clinical answer cache path.
+  try {
+    const {
+      detectSelectEncounterIntent,
+    } = require("../services/actions/encounterTargetResolver");
+    if (detectSelectEncounterIntent(prompt)) {
+      return dispatchToHandler(options);
+    }
+  } catch {
+    /* continue to cache path */
+  }
   const questionKey = answerCache.cacheableQuestion(prompt, classification, history);
   if (!questionKey || !pool || !hasAuthorizedPatientScope(clinicalContext)) {
     return dispatchToHandler(options);
@@ -1012,10 +1475,105 @@ async function bindNamedPatientForClinicalAction({
   userId,
   activeEpoch,
   bodyEncounterId = null,
+  collectionRef = null,
+  history = [],
 }) {
-  const named = await resolveNamedPatientFromPrompt(pool, prompt, practiceId);
-  if (named.status !== "unique") {
-    return { named, bound: false };
+  // Prefer worklist patient + DOS → exact encounter (never latest fallback)
+  let worklistEncounterId = bodyEncounterId || null;
+  let worklistPatientId = null;
+  try {
+    const namedWl = resolveNamedWorklistTarget({
+      prompt,
+      history,
+      collectionRef,
+      clinicalContext: practiceContext,
+    });
+    if (namedWl.status === "worklist_unique" && namedWl.patientId) {
+      worklistPatientId = namedWl.patientId;
+      if (namedWl.encounterId) worklistEncounterId = namedWl.encounterId;
+    } else if (namedWl.status === "worklist_ambiguous") {
+      return {
+        named: {
+          status: "ambiguous",
+          results: [],
+          extracted: namedWl.extracted || {},
+        },
+        bound: false,
+        worklistAmbiguous: true,
+        matches: namedWl.matches || [],
+      };
+    }
+  } catch {
+    /* fall through to DB name search */
+  }
+
+  let named;
+  if (worklistPatientId) {
+    named = {
+      status: "unique",
+      patient: { patient_id: worklistPatientId },
+      extracted: {},
+      results: [],
+    };
+  } else {
+    named = await resolveNamedPatientFromPrompt(pool, prompt, practiceId);
+    if (named.status !== "unique") {
+      return { named, bound: false };
+    }
+  }
+
+  // Patient + DOS against authorized encounter list when worklist miss
+  let resolvedEncounterId = worklistEncounterId || bodyEncounterId || null;
+  if (!resolvedEncounterId && pool) {
+    try {
+      const {
+        extractDates,
+      } = require("../services/actions/encounterTargetResolver");
+      const {
+        listPatientEncounters,
+      } = require("../services/encounterService");
+      const {
+        resolveEncounterTargetForWrite,
+      } = require("../services/actions/clinicalNoteDraftAction");
+      const dates = extractDates(prompt);
+      if (dates.length) {
+        const tempCtx = await authorizePatientInContext(
+          pool,
+          practiceContext,
+          named.patient.patient_id,
+          { epoch: activeEpoch, encounterId: null },
+        );
+        const encounters = await listPatientEncounters(pool, tempCtx, {
+          limit: 25,
+        });
+        const resolved = resolveEncounterTargetForWrite({
+          prompt,
+          history,
+          clinicalContext: tempCtx,
+          encounters,
+        });
+        if (resolved.encounterId) {
+          resolvedEncounterId = resolved.encounterId;
+        } else if (resolved.reason === "ambiguous_date") {
+          return {
+            named,
+            bound: false,
+            encounterAmbiguous: true,
+            dos: dates[0],
+          };
+        } else if (dates.length === 1) {
+          return {
+            named,
+            bound: false,
+            encounterNotFound: true,
+            dos: dates[0],
+            patientId: String(named.patient.patient_id),
+          };
+        }
+      }
+    } catch {
+      /* keep patient-only bind */
+    }
   }
 
   const nextEpoch = incrementEpoch(activeEpoch);
@@ -1025,7 +1583,7 @@ async function bindNamedPatientForClinicalAction({
     named.patient.patient_id,
     {
       epoch: nextEpoch,
-      encounterId: bodyEncounterId || null,
+      encounterId: resolvedEncounterId || null,
     },
   );
   const activeSessionContext = deriveSessionContext({
@@ -1272,24 +1830,74 @@ const generateWithHistory = async (req, res) => {
     // Defense: create/generate clinical note draft must stay on the draft
     // workflow even if Gemini/rules mislabeled it as PATIENT_LOOKUP /
     // ENCOUNTER_LIST because of pasted "Patient Name:" / visit-history text.
+    // Also remount short patient+DOS / DOS follow-ups after a create ask.
     try {
       const {
         detectSaveClinicalNoteDraftIntent,
         detectNoteType,
         METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
       } = require("../services/actions/clinicalNoteDraftAction");
-      if (detectSaveClinicalNoteDraftIntent(prompt)) {
+      if (
+        detectSaveClinicalNoteDraftIntent(prompt) ||
+        isPendingClinicalNoteDraftEncounterPick(prompt, historyForClassify)
+      ) {
+        const noteTypeSource = detectSaveClinicalNoteDraftIntent(prompt)
+          ? prompt
+          : (() => {
+              const list = Array.isArray(historyForClassify)
+                ? historyForClassify
+                : [];
+              for (let i = list.length - 1; i >= 0; i -= 1) {
+                const turn = list[i];
+                if (
+                  turn?.role === "user" &&
+                  detectSaveClinicalNoteDraftIntent(turn.content)
+                ) {
+                  return turn.content;
+                }
+              }
+              return prompt;
+            })();
         classification = createIntentResult({
           intent: INTENTS.WORKFLOW_ACTION,
           source: "rules",
-          reason: "create/save clinical note draft",
+          reason: detectSaveClinicalNoteDraftIntent(prompt)
+            ? "create/save clinical note draft"
+            : "pending clinical note draft encounter pick",
           methodName: SAVE_NOTE_DRAFT_METHOD,
           methodPayload: {
             ...(classification.methodPayload || {}),
-            noteType: detectNoteType(prompt),
+            noteType: detectNoteType(noteTypeSource),
           },
           nextAction: "route_method",
           confidence: Math.max(Number(classification.confidence) || 0, 0.92),
+        });
+      }
+    } catch {
+      // keep original classification
+    }
+
+    // Remount "select this encounter" away from WORKFLOW_ACTION write refuse.
+    // Context bind only — never ActionGateway / chart write.
+    try {
+      const {
+        detectSelectEncounterIntent,
+        isExplicitPracticeWideDosListPrompt,
+      } = require("../services/actions/encounterTargetResolver");
+      if (
+        detectSelectEncounterIntent(prompt) &&
+        !isExplicitPracticeWideDosListPrompt(prompt) &&
+        !isCreateClinicalNoteDraftRequest(prompt, classification) &&
+        !isPendingClinicalNoteDraftEncounterPick(prompt, historyForClassify)
+      ) {
+        classification = createIntentResult({
+          intent: INTENTS.CLINICAL_QA,
+          source: "rules",
+          reason: "encounter context selection",
+          nextAction: "retrieve_chart",
+          confidence: 0.95,
+          methodName: null,
+          methodPayload: {},
         });
       }
     } catch {
@@ -1609,12 +2217,79 @@ const generateWithHistory = async (req, res) => {
         });
       } else if (activePatientId) {
         const sessionEncounterId = session?.metadata?.encounterId || null;
-        const continueEncounterId = resolveRequestEncounterId({
+        let continueEncounterId = resolveRequestEncounterId({
           bodyEncounterId,
           bodyContextMode,
           sessionEncounterId,
           requestPatientId: bodyPatientId || null,
         });
+
+        // Patient + DOS / DOS-only follow-up for note create → bind exact encounter
+        // into ENCOUNTER session context (never latest fallback).
+        if (
+          !bodyEncounterId &&
+          (classification?.methodName ===
+            "save_encounter_clinical_note_draft" ||
+            isPendingClinicalNoteDraftEncounterPick(
+              prompt,
+              historyForClassify.length
+                ? historyForClassify
+                : session?.history || [],
+            ))
+        ) {
+          try {
+            const {
+              extractDates,
+            } = require("../services/actions/encounterTargetResolver");
+            const {
+              listPatientEncounters,
+            } = require("../services/encounterService");
+            const {
+              resolveEncounterTargetForWrite,
+            } = require("../services/actions/clinicalNoteDraftAction");
+            const {
+              resolveNamedWorklistTarget: resolveWlDos,
+            } = require("../services/actions/namedWorklistTargetResolver");
+
+            const wlHit = resolveWlDos({
+              prompt,
+              history: session?.history || historyForClassify || [],
+              collectionRef:
+                session?.metadata?.lastWorklistCollection || null,
+              clinicalContext: practiceContext,
+            });
+            if (
+              wlHit.status === "worklist_unique" &&
+              wlHit.encounterId &&
+              (!wlHit.patientId ||
+                String(wlHit.patientId) === String(activePatientId))
+            ) {
+              continueEncounterId = wlHit.encounterId;
+            } else if (extractDates(prompt).length) {
+              const tempCtx = await authorizePatientInContext(
+                pool,
+                practiceContext,
+                activePatientId,
+                { epoch: activeEpoch, encounterId: null },
+              );
+              const encounters = await listPatientEncounters(pool, tempCtx, {
+                limit: 25,
+              });
+              const resolved = resolveEncounterTargetForWrite({
+                prompt,
+                history: session?.history || historyForClassify || [],
+                clinicalContext: tempCtx,
+                encounters,
+              });
+              if (resolved.encounterId) {
+                continueEncounterId = resolved.encounterId;
+              }
+            }
+          } catch {
+            /* keep continueEncounterId */
+          }
+        }
+
         clinicalContext = await authorizePatientInContext(
           pool,
           practiceContext,
@@ -1628,6 +2303,33 @@ const generateWithHistory = async (req, res) => {
           patientId: activePatientId,
           encounterId: clinicalContext.encounterId,
         });
+
+        // Persist ENCOUNTER bind when DOS/worklist resolved a visit this turn
+        if (
+          clinicalContext.encounterId &&
+          String(clinicalContext.encounterId) !==
+            String(sessionEncounterId || "")
+        ) {
+          try {
+            await updateOwnedSession(sessionId, userId, {
+              patientId: activePatientId,
+              metadata: {
+                ...(session.metadata || {}),
+                practiceId,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+                encounterId: clinicalContext.encounterId,
+              },
+            });
+            await updateChatSession(dbSessionId, {
+              sessionContext: activeSessionContext,
+              encounterId: clinicalContext.encounterId,
+            });
+          } catch {
+            /* non-fatal — method payload still carries encounterId */
+          }
+        }
+
         logInfo("chat.context.resolved", {
           stage: "session_continue",
           hasPatientId: true,
@@ -1898,22 +2600,30 @@ const generateWithHistory = async (req, res) => {
           let namedBindAttempted = false;
           // Never auto-bind a patient from names inside pasted clinical note
           // content (e.g. "Patient Name: Ronald …" while creating an IMC note).
+          // Explicit follow-ups like "patient Walter Lashar DOS 2026-12-03"
+          // MUST still bind — those are encounter picks, not paste identity.
           let skipNamedBindForNoteDraft = false;
           try {
             const {
               detectSaveClinicalNoteDraftIntent,
             } = require("../services/actions/clinicalNoteDraftAction");
+            const pendingPick = isPendingClinicalNoteDraftEncounterPick(
+              prompt,
+              historyForClassify.length
+                ? historyForClassify
+                : session?.history || [],
+            );
             skipNamedBindForNoteDraft = Boolean(
-              detectSaveClinicalNoteDraftIntent(prompt) ||
-                classification?.methodName ===
-                  "save_encounter_clinical_note_draft",
+              detectSaveClinicalNoteDraftIntent(prompt) && !pendingPick,
             );
           } catch {
             skipNamedBindForNoteDraft = false;
           }
 
           if (
-            allowsNamedPatientClinicalBind(classification.intent) &&
+            (allowsNamedPatientClinicalBind(classification.intent) ||
+              classification?.methodName ===
+                "save_encounter_clinical_note_draft") &&
             !skipNamedBindForNoteDraft
           ) {
             namedBindAttempted = true;
@@ -1928,12 +2638,63 @@ const generateWithHistory = async (req, res) => {
                 userId,
                 activeEpoch,
                 bodyEncounterId,
+                collectionRef:
+                  session?.metadata?.lastWorklistCollection || null,
+                history: historyForClassify.length
+                  ? historyForClassify
+                  : session?.history || [],
               });
             } catch (err) {
               if (err instanceof AuthorizationError) {
                 return sendAuthError(res, err);
               }
               throw err;
+            }
+
+            if (bindResult.worklistAmbiguous) {
+              try {
+                const {
+                  formatAmbiguousWorklistAsk,
+                } = require("../services/actions/namedWorklistTargetResolver");
+                const ask = formatAmbiguousWorklistAsk(
+                  bindResult.matches || [],
+                  bindResult.named?.extracted || {},
+                );
+                return res.json({
+                  success: true,
+                  result: ask,
+                  sessionId,
+                  intent: classification.intent,
+                  actionRequested: true,
+                  executed: false,
+                });
+              } catch {
+                /* fall through */
+              }
+            }
+            if (bindResult.encounterAmbiguous) {
+              return res.json({
+                success: true,
+                result:
+                  `Multiple encounters match DOS ${bindResult.dos} for that patient. ` +
+                  `Please provide the Encounter ID. I will not guess which visit to use.`,
+                sessionId,
+                intent: classification.intent,
+                actionRequested: true,
+                executed: false,
+              });
+            }
+            if (bindResult.encounterNotFound) {
+              return res.json({
+                success: true,
+                result:
+                  `No encounter was found for that patient on DOS ${bindResult.dos}. ` +
+                  `I will not create a note or select a different visit automatically.`,
+                sessionId,
+                intent: classification.intent,
+                actionRequested: true,
+                executed: false,
+              });
             }
 
             if (bindResult.stale) {
@@ -2294,6 +3055,11 @@ const generateWithHistory = async (req, res) => {
 
       let cacheCandidate = null;
       let worklistCollection = null;
+      let selectedEncounterId = null;
+      let selectedPatientId = null;
+      let selectedDos = null;
+      let selectedMatch = null;
+      let resolvedEncounterSeed = null;
       const result = demographicAnswer
         ? demographicAnswer.text
         : await dispatchWithClinicalAnswerCache({
@@ -2308,14 +3074,72 @@ const generateWithHistory = async (req, res) => {
           assertEpochStillActive(sessionId, userId, expected, dbSessionId),
         authToken,
         doctorPreferences,
+        practiceContext,
         collectionRef: session?.metadata?.lastWorklistCollection || null,
+        lastResolvedEncounter:
+          session?.metadata?.lastResolvedEncounter || null,
         onCacheCandidate: (candidate) => { cacheCandidate = candidate; },
         onSummaryEvidence: (evidence) => {
           if (evidence?.type === "practice_worklist_collection") {
             worklistCollection = evidence.collectionRef || null;
+            const items = Array.isArray(evidence.collectionRef?.items)
+              ? evidence.collectionRef.items
+              : [];
+            // Unique single-card resolution seeds lastResolved for a later
+            // "select this encounter" — does NOT auto-bind ENCOUNTER context.
+            if (items.length === 1 && items[0]?.encounterId) {
+              resolvedEncounterSeed = {
+                encounterId: String(items[0].encounterId),
+                patientId: items[0].patientId
+                  ? String(items[0].patientId)
+                  : null,
+                dateOfService: items[0].dateOfService || null,
+                visitStatus: items[0].visitStatus || null,
+                providerName: items[0].providerName || null,
+                mrn: items[0].mrn || null,
+              };
+            }
+          }
+          if (
+            (evidence?.type === "encounter_selection" ||
+              evidence?.type === "encounter_dos_selection") &&
+            evidence.encounterId
+          ) {
+            selectedEncounterId = String(evidence.encounterId);
+            selectedPatientId = evidence.patientId
+              ? String(evidence.patientId)
+              : null;
+            selectedDos = evidence.dos || null;
+            selectedMatch = evidence.match || null;
           }
         },
       });
+
+      // Persist ENCOUNTER context after conversational encounter selection
+      if (selectedEncounterId) {
+        const bindPatient =
+          selectedPatientId || activePatientId || null;
+        if (bindPatient) {
+          try {
+            clinicalContext = await authorizePatientInContext(
+              pool,
+              practiceContext,
+              bindPatient,
+              {
+                epoch: activeEpoch,
+                encounterId: selectedEncounterId,
+              },
+            );
+            activePatientId = String(bindPatient);
+            activeSessionContext = deriveSessionContext({
+              patientId: activePatientId,
+              encounterId: clinicalContext.encounterId,
+            });
+          } catch (err) {
+            logError("chat.context.encounter_selection_bind", err);
+          }
+        }
+      }
 
       // Drop stale async results if a concurrent switch advanced the epoch
       const epochGuard = await assertEpochStillActive(
@@ -2368,6 +3192,26 @@ const generateWithHistory = async (req, res) => {
         }),
       ];
 
+      const resolvedEncounterMeta =
+        selectedEncounterId || resolvedEncounterSeed?.encounterId
+          ? {
+              lastResolvedEncounter: selectedEncounterId
+                ? {
+                    encounterId: selectedEncounterId,
+                    patientId: selectedPatientId || activePatientId || null,
+                    dateOfService:
+                      selectedDos ||
+                      clinicalContext.dateOfService ||
+                      selectedMatch?.dateOfService ||
+                      null,
+                    visitStatus: selectedMatch?.visitStatus || null,
+                    providerName: selectedMatch?.providerName || null,
+                    mrn: selectedMatch?.mrn || null,
+                  }
+                : resolvedEncounterSeed,
+            }
+          : {};
+
       await updateOwnedSession(sessionId, userId, {
         patientId: activePatientId,
         history: chatHistory,
@@ -2382,9 +3226,20 @@ const generateWithHistory = async (req, res) => {
           ...(worklistCollection
             ? { lastWorklistCollection: worklistCollection }
             : {}),
+          ...resolvedEncounterMeta,
         },
       });
-      await updateChatSession(dbSessionId, {}, userId);
+      await updateChatSession(
+        dbSessionId,
+        {
+          sessionContext: activeSessionContext,
+          ...(clinicalContext.encounterId
+            ? { encounterId: clinicalContext.encounterId }
+            : {}),
+          ...(activePatientId ? { patientId: activePatientId } : {}),
+        },
+        userId,
+      );
 
       return res.json({
         success: true,
@@ -2484,6 +3339,32 @@ const generateWithHistory = async (req, res) => {
         intent: classification.intent,
         riskLevel: classification.riskLevel,
       });
+    }
+
+    // DOS selection without a patient is not a practice-wide worklist.
+    try {
+      const {
+        detectSelectEncounterByDosIntent,
+        isExplicitPracticeWideDosListPrompt,
+      } = require("../services/actions/encounterTargetResolver");
+      if (
+        !patientId &&
+        detectSelectEncounterByDosIntent(prompt) &&
+        !isExplicitPracticeWideDosListPrompt(prompt)
+      ) {
+        return res.json({
+          success: true,
+          result:
+            "Please select a patient first, then choose a date of service for that patient's encounter. " +
+            "A DOS alone is not a practice-wide worklist request.",
+          intent: INTENTS.CLARIFICATION,
+          riskLevel: "R0",
+          actionRequested: false,
+          executed: false,
+        });
+      }
+    } catch {
+      /* continue */
     }
 
     // PRACTICE_WORKFLOW without patient — durable PRACTICE session + read-only worklist
@@ -2745,15 +3626,19 @@ const generateWithHistory = async (req, res) => {
 
     // Named-patient clinical writes (e.g. "sign today Wright, Samuel note") may
     // resolve a practice-authorized patient before refusing / asking to select.
-    // Never bind from names inside pasted clinical note bodies.
+    // Never bind from names inside pasted clinical note bodies; allow explicit
+    // patient+DOS encounter picks after a note-create ask.
     let skipNamedBindForNoteDraftAsk = false;
     try {
       const {
         detectSaveClinicalNoteDraftIntent,
       } = require("../services/actions/clinicalNoteDraftAction");
+      const pendingPick = isPendingClinicalNoteDraftEncounterPick(
+        prompt,
+        historyForClassify,
+      );
       skipNamedBindForNoteDraftAsk = Boolean(
-        detectSaveClinicalNoteDraftIntent(prompt) ||
-          classification?.methodName === "save_encounter_clinical_note_draft",
+        detectSaveClinicalNoteDraftIntent(prompt) && !pendingPick,
       );
     } catch {
       skipNamedBindForNoteDraftAsk = false;
@@ -3635,4 +4520,6 @@ module.exports = {
   dispatchWithClinicalAnswerCache,
   runClinicalQaDispatch,
   PATIENT_BOUND_CLARIFICATION,
+  resolveAndBindEncounterSelection,
+  formatEncounterSelectionConfirmation,
 };

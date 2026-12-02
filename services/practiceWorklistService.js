@@ -389,6 +389,23 @@ function detectPracticeWorklistIntent(prompt) {
     // continue if draft detector unavailable
   }
 
+  // "Select this DOS …" with an active patient is encounter binding, not a
+  // practice-wide worklist (unless the doctor explicitly asks for all patients).
+  try {
+    const {
+      detectSelectEncounterByDosIntent,
+      isExplicitPracticeWideDosListPrompt,
+    } = require("./actions/encounterTargetResolver");
+    if (
+      detectSelectEncounterByDosIntent(prompt) &&
+      !isExplicitPracticeWideDosListPrompt(prompt)
+    ) {
+      return null;
+    }
+  } catch {
+    // continue if DOS-select detector unavailable
+  }
+
   const worklistNoun =
     /\b(today'?s?\s+encounters?|encounters?\s+today|today\s+encounters?|unseen|unsigned|unassigned|sidelist|sidelisted|worklist|patients?\s+scheduled|scheduled\s+today|assign(?:ed)?\s+to\s+me|under my name|my\s+(?:encounters?|patients?|worklist)|(?:encounters?|patients?)\s+assign(?:ed)?\s+to\s+me|(?:physician|provider|doctor)\s+is\s+me|today'?s?\s+patients?|patients?\s+today)\b/.test(
       lower,

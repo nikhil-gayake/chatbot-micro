@@ -67,6 +67,12 @@ const ACTION_NAME_STOPWORDS = new Set(
     "named",
     "give",
     "provide",
+    "dos",
+    "mrn",
+    "dob",
+    "fin",
+    "csn",
+    "visit",
   ].map((s) => s.toLowerCase()),
 );
 
@@ -126,6 +132,25 @@ function extractPatientQueryDeterministic(message) {
     if (
       !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
       !ACTION_NAME_STOPWORDS.has(last.toLowerCase())
+    ) {
+      return { name: `${last}, ${first}` };
+    }
+  }
+
+  // "patient WALTER LASHAR" / "Patient Walter Lashar DOS 2026-12-03"
+  // Explicit patient selection — not "Patient Name:" labels inside clinical pastes
+  // (those use a colon after Name and are handled only as identity hints elsewhere).
+  const patientFirstLast = text.match(
+    /\bpatient\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
+  );
+  if (patientFirstLast) {
+    const first = patientFirstLast[1].trim();
+    const last = patientFirstLast[2].trim();
+    if (
+      !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
+      !ACTION_NAME_STOPWORDS.has(last.toLowerCase()) &&
+      first.toLowerCase() !== "name" &&
+      last.toLowerCase() !== "name"
     ) {
       return { name: `${last}, ${first}` };
     }

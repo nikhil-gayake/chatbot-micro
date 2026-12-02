@@ -8,6 +8,34 @@ const DATE_RE = /\b(20\d{2}-\d{2}-\d{2})\b/;
 const ENCOUNTER_ID_LINE_RE =
   /Encounter ID:\s*([0-9a-f-]{36})/gi;
 
+function ymdFromParts(year, month, day) {
+  const y = Number(year);
+  const m = Number(month);
+  const d = Number(day);
+  if (
+    !Number.isFinite(y) ||
+    !Number.isFinite(m) ||
+    !Number.isFinite(d) ||
+    y < 2000 ||
+    y > 2100 ||
+    m < 1 ||
+    m > 12 ||
+    d < 1 ||
+    d > 31
+  ) {
+    return null;
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
 function extractUuids(text) {
   const out = [];
   const re = new RegExp(UUID_RE.source, "gi");
@@ -18,13 +46,43 @@ function extractUuids(text) {
   return out;
 }
 
+/**
+ * Extract calendar DOS values as YYYY-MM-DD.
+ * Supports ISO (2026-12-03), slash ISO (2026/12/03), and unambiguous
+ * MDY/DMY numerics. Ambiguous day/month pairs are skipped (caller asks).
+ */
 function extractDates(text) {
+  const raw = String(text || "");
   const out = [];
-  const re = new RegExp(DATE_RE.source, "g");
-  let m;
-  while ((m = re.exec(String(text || ""))) !== null) {
-    out.push(m[1]);
+  const push = (ymd) => {
+    if (ymd && !out.includes(ymd)) out.push(ymd);
+  };
+
+  const iso = raw.matchAll(/\b(20\d{2})-(\d{2})-(\d{2})\b/g);
+  for (const m of iso) {
+    push(ymdFromParts(m[1], m[2], m[3]));
   }
+
+  // 2026/12/03 or 2026.12.03
+  const isoSlash = raw.matchAll(/\b(20\d{2})[\/.](\d{1,2})[\/.](\d{1,2})\b/g);
+  for (const m of isoSlash) {
+    push(ymdFromParts(m[1], m[2], m[3]));
+  }
+
+  // 12/03/2026 or 03-12-2026 — only when day/month is unambiguous
+  const slash = raw.matchAll(/\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](20\d{2})\b/g);
+  for (const m of slash) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const y = Number(m[3]);
+    const asDmy = ymdFromParts(y, b, a);
+    const asMdy = ymdFromParts(y, a, b);
+    if (a > 12 && b <= 12 && asDmy) push(asDmy);
+    else if (b > 12 && a <= 12 && asMdy) push(asMdy);
+    else if (asDmy && asMdy && asDmy === asMdy) push(asMdy);
+    // ambiguous MDY vs DMY → skip; do not invent a DOS
+  }
+
   return out;
 }
 
@@ -68,6 +126,321 @@ function matchEncounterByDate(encounters, dateStr) {
     encounters.find((e) => String(e.dateOfService || "").slice(0, 10) === target) ||
     null
   );
+}
+
+function encountersOnDate(encounters, dateStr) {
+  if (!dateStr || !Array.isArray(encounters)) return [];
+  const target = String(dateStr).slice(0, 10);
+  return encounters.filter(
+    (e) => String(e.dateOfService || e.date_of_service || "").slice(0, 10) === target,
+  );
+}
+
+/**
+ * Explicit practice-wide "all patients / list of patients for DOS" asks.
+ * These must remain PRACTICE_WORKFLOW — never patient encounter bind.
+ */
+function isExplicitPracticeWideDosListPrompt(prompt) {
+  const lower = String(prompt || "")
+    .toLowerCase()
+    .trim();
+  if (!lower) return false;
+  return (
+    /\b(all\s+patients?|list\s+of\s+patients?|patients?\s+(?:for|on|scheduled)|practice\s+worklist|everyone\s+(?:for|on))\b/.test(
+      lower,
+    ) &&
+    (extractDates(prompt).length > 0 ||
+      /\b(today|yesterday|tomorrow|dos|date\s+of\s+service)\b/.test(lower))
+  );
+}
+
+/**
+ * "Select this DOS 2026-12-01" / "use DOS …" — bind an encounter for the
+ * already-selected patient. Must never become a practice-wide worklist.
+ *
+ * @returns {{ dos: string, matched: true } | null}
+ */
+function detectSelectEncounterByDosIntent(prompt) {
+  const hit = detectSelectEncounterIntent(prompt);
+  if (!hit?.matched || !hit.dos) return null;
+  return { dos: hit.dos, matched: true };
+}
+
+/**
+ * Conversational encounter-context selection (not a clinical chart write).
+ * Covers: "select this encounter", "select this one", "use this encounter",
+ * "select this DOS 2026-12-01", "open this encounter in Tia", etc.
+ *
+ * @returns {{
+ *   matched: true,
+ *   mode: 'referent'|'dos'|'named',
+ *   dos?: string|null,
+ * } | null}
+ */
+function detectSelectEncounterIntent(prompt) {
+  const text = String(prompt || "").trim();
+  if (!text || text.length > 280) return null;
+  if (isExplicitPracticeWideDosListPrompt(text)) return null;
+
+  // Chart writes / note generation / extract — not context selection
+  if (
+    /\b(generate|create|prepare|convert|genreate|extract|summarize|sign|mark|prescribe|order|delete|finalize|unsign)\b/i.test(
+      text,
+    )
+  ) {
+    return null;
+  }
+  // Listing asks stay on encounter list / worklist
+  if (
+    /\b(show|list|display|how many|count|retrieve|find all)\b/i.test(text) &&
+    /\b(encounters?|patients?|worklist)\b/i.test(text)
+  ) {
+    return null;
+  }
+
+  const lower = text.toLowerCase();
+  const selectVerb =
+    /\b(select|use|pick|choose|set|bind|open|take|keep)\b/.test(lower) ||
+    /\b(go\s+to|switch\s+to|work\s+with)\b/.test(lower);
+
+  if (!selectVerb) return null;
+
+  let dates = extractDates(text);
+  let dateError = null;
+  let parsedDos = null;
+  try {
+    const {
+      parseWorklistDateExpression,
+    } = require("../practiceWorklistService");
+    parsedDos = parseWorklistDateExpression(text);
+    if (!dates.length && parsedDos?.status === "resolved" && parsedDos.dos) {
+      dates = [parsedDos.dos];
+    }
+    if (
+      parsedDos?.status === "ambiguous" ||
+      parsedDos?.status === "invalid"
+    ) {
+      dateError = parsedDos.message || "Please clarify the date.";
+    }
+  } catch {
+    /* keep extractDates only */
+  }
+
+  // "select this encounter" / "select this one" / "use this visit" /
+  // "select the previously found encounter"
+  if (
+    /\b(this|that|the)\s+(encounter|one|visit)\b/.test(lower) ||
+    /\b(previously\s+(found|identified|resolved|shown)|prior)\s+encounter\b/.test(
+      lower,
+    ) ||
+    /\bencounter\s+in\s+tia\b/.test(lower) ||
+    /\bwork\s+with\s+this\b/.test(lower) ||
+    /\bopen\s+this\s+encounter\b/.test(lower)
+  ) {
+    return {
+      matched: true,
+      mode: dates.length ? "dos" : "referent",
+      dos: dates[0] || null,
+      dateError: null,
+    };
+  }
+
+  const dosCue =
+    /\b(this|that|the)\s+(dos|date\s+of\s+service|date)\b/.test(lower) ||
+    /^\s*(dos|date\s+of\s+service)\b/.test(lower) ||
+    /\bfor\s+(this\s+)?(dos|date\s+of\s+service)\b/.test(lower) ||
+    /\bencounter\s+for\s+(this\s+)?(dos|date)\b/.test(lower) ||
+    // "select DOS 2026-12-01" / "select DOS 30-12-2026" (no "this" required)
+    /\b(select|use|pick|choose|set|bind|open)\b[\s\w-]{0,20}\b(dos|date\s+of\s+service)\b/.test(
+      lower,
+    );
+
+  // "select this DOS …" / "select DOS …"
+  if (dosCue) {
+    if (dates.length) {
+      return { matched: true, mode: "dos", dos: dates[0], dateError: null };
+    }
+    return {
+      matched: true,
+      mode: "dos",
+      dos: null,
+      dateError:
+        dateError ||
+        "Please provide a date of service as YYYY-MM-DD (for example 2026-12-01).",
+    };
+  }
+
+  // "Use Madison Hill's encounter from December 1" — named + date
+  if (dates.length && /\bencounter\b/.test(lower)) {
+    return { matched: true, mode: "named", dos: dates[0], dateError: null };
+  }
+
+  return null;
+}
+
+/**
+ * Resolve "this encounter" from trusted session evidence only:
+ * lastResolvedEncounter, worklist collection items, or unique history card.
+ * Never invents IDs and never picks the first of many.
+ */
+function resolveReferencedEncounterCandidate({
+  history = [],
+  collectionRef = null,
+  lastResolvedEncounter = null,
+  activePatientId = null,
+} = {}) {
+  if (
+    lastResolvedEncounter?.encounterId &&
+    (!activePatientId ||
+      !lastResolvedEncounter.patientId ||
+      String(lastResolvedEncounter.patientId) === String(activePatientId))
+  ) {
+    return {
+      status: "unique",
+      encounterId: String(lastResolvedEncounter.encounterId),
+      patientId: lastResolvedEncounter.patientId
+        ? String(lastResolvedEncounter.patientId)
+        : activePatientId
+          ? String(activePatientId)
+          : null,
+      source: "last_resolved",
+      match: lastResolvedEncounter,
+    };
+  }
+
+  // Prefer the most recent assistant encounter card when it names exactly one ID.
+  // Stale multi-item worklist collections must not block "select this encounter"
+  // after a later unique patient+DOS resolution.
+  const listed = encounterIdsFromHistory(history);
+  if (listed.length === 1) {
+    return {
+      status: "unique",
+      encounterId: String(listed[0]),
+      patientId: activePatientId ? String(activePatientId) : null,
+      source: "history_unique_uuid",
+      match: { encounterId: listed[0] },
+    };
+  }
+
+  let items = [];
+  try {
+    const {
+      compactWorklistItems,
+      parseWorklistItemsFromHistory,
+    } = require("./namedWorklistTargetResolver");
+    items = [
+      ...compactWorklistItems(collectionRef?.items || []),
+      ...parseWorklistItemsFromHistory(history),
+    ];
+  } catch {
+    items = [];
+  }
+
+  // Dedupe by encounterId
+  const byId = new Map();
+  for (const item of items) {
+    if (item?.encounterId && !byId.has(String(item.encounterId))) {
+      byId.set(String(item.encounterId), item);
+    }
+  }
+  let candidates = [...byId.values()];
+  if (activePatientId) {
+    const scoped = candidates.filter(
+      (c) =>
+        !c.patientId || String(c.patientId) === String(activePatientId),
+    );
+    if (scoped.length) candidates = scoped;
+  }
+
+  if (candidates.length === 1) {
+    return {
+      status: "unique",
+      encounterId: String(candidates[0].encounterId),
+      patientId: candidates[0].patientId
+        ? String(candidates[0].patientId)
+        : activePatientId
+          ? String(activePatientId)
+          : null,
+      source: "collection_or_history",
+      match: candidates[0],
+    };
+  }
+
+  if (listed.length > 1 || candidates.length > 1) {
+    return {
+      status: "ambiguous",
+      encounterId: null,
+      matches: candidates.length
+        ? candidates
+        : listed.map((id) => ({ encounterId: id })),
+      source: "ambiguous_list",
+    };
+  }
+
+  return {
+    status: "none",
+    encounterId: null,
+    source: "no_candidate",
+  };
+}
+
+/**
+ * Resolve DOS against an authorized patient encounter list.
+ * Never invents / never falls back to latest.
+ *
+ * @returns {{
+ *   status: 'unique'|'ambiguous'|'none'|'no_dos',
+ *   encounterId?: string|null,
+ *   dos?: string|null,
+ *   matches?: array,
+ *   message?: string,
+ * }}
+ */
+function resolvePatientEncounterByDos({
+  encounters = [],
+  dos = null,
+  patientLabel = "this patient",
+} = {}) {
+  const target = dos ? String(dos).slice(0, 10) : null;
+  if (!target) {
+    return {
+      status: "no_dos",
+      encounterId: null,
+      message:
+        "Please provide a date of service (YYYY-MM-DD) to select an encounter.",
+    };
+  }
+
+  const sameDay = encountersOnDate(encounters, target);
+  if (sameDay.length === 1 && sameDay[0]?.encounterId) {
+    return {
+      status: "unique",
+      encounterId: String(sameDay[0].encounterId),
+      dos: target,
+      match: sameDay[0],
+      matches: sameDay,
+    };
+  }
+  if (sameDay.length > 1) {
+    return {
+      status: "ambiguous",
+      encounterId: null,
+      dos: target,
+      matches: sameDay,
+      message:
+        `Multiple encounters for ${patientLabel} match DOS ${target}. ` +
+        `Please provide the Encounter ID. I will not guess which visit to use.`,
+    };
+  }
+  return {
+    status: "none",
+    encounterId: null,
+    dos: target,
+    matches: [],
+    message:
+      `No encounters found for ${patientLabel} on ${target}. ` +
+      `I will not select a visit from another date or broaden to the practice worklist.`,
+  };
 }
 
 /**
@@ -404,6 +777,12 @@ module.exports = {
   resolveEncounterTarget,
   encounterIdsFromHistory,
   matchEncounterByDate,
+  encountersOnDate,
+  isExplicitPracticeWideDosListPrompt,
+  detectSelectEncounterByDosIntent,
+  detectSelectEncounterIntent,
+  resolveReferencedEncounterCandidate,
+  resolvePatientEncounterByDos,
   isActionConfirmation,
   isActionCancellation,
   detectSeenUnseenIntent,
