@@ -80,7 +80,7 @@ function normalizeQuery(query) {
  */
 const DEMOGRAPHIC_CLINICAL_BLOCK = /\b(diabetes|diabetic|medication|medications|\bmeds\b|diagnosis|diagnoses|diagnosed|history|encounter|encounters|visit|visits|note|notes|\blabs?\b|headache|pain|allerg(?:y|ies)|symptoms?|blood pressure|\ba1c\b|glucose|summarize|summary|assessment|\bhpi\b|prescription|dosage?|condition|disease|cancer|hypertension|complaint|problem|treatment|procedure|surgery|vitals?|chart|timeline|trend|chief)\b/i;
 
-const DEMOGRAPHIC_LEAD = "(?:please |kindly )?(?:can you |could you |would you )?(?:please )?(?:tell me |give me |show me )?";
+const DEMOGRAPHIC_LEAD = "(?:please |kindly )?(?:can you |could you |would you )?(?:please )?(?:tell me |give me |show me |provide me |provide )?";
 const DEMOGRAPHIC_WHO = "(?:the |this |current )?(?:patient(?:'s)?|their|his|her)";
 
 const DEMOGRAPHIC_ASKS = Object.freeze([
@@ -127,6 +127,40 @@ const DEMOGRAPHIC_ASKS = Object.freeze([
     label: "MRN",
     re: new RegExp(
       `^${DEMOGRAPHIC_LEAD}(?:what(?: is|'s) )?${DEMOGRAPHIC_WHO} (?:mrn|medical record number|record number)$`,
+      "i",
+    ),
+  },
+  {
+    field: "mrn",
+    label: "MRN",
+    re: new RegExp(
+      `^${DEMOGRAPHIC_LEAD}(?:the )?(?:mrn|medical record number|record number)(?: for ${DEMOGRAPHIC_WHO})?$`,
+      "i",
+    ),
+  },
+  {
+    // "Give me MRN for Matthew Clark" — answers from authorized context after
+    // named bind; the name itself is not read from conversation text.
+    field: "mrn",
+    label: "MRN",
+    re: new RegExp(
+      `^${DEMOGRAPHIC_LEAD}(?:the )?(?:mrn|medical record number|record number) for [a-z][a-z'\\-]+(?:\\s+[a-z][a-z'\\-]+)?,?\\s*[a-z][a-z'\\-]+$`,
+      "i",
+    ),
+  },
+  {
+    field: "dob",
+    label: "date of birth",
+    re: new RegExp(
+      `^${DEMOGRAPHIC_LEAD}(?:the )?(?:dob|date of birth|birth date)(?: for ${DEMOGRAPHIC_WHO})?$`,
+      "i",
+    ),
+  },
+  {
+    field: "name",
+    label: "name",
+    re: new RegExp(
+      `^${DEMOGRAPHIC_LEAD}(?:what(?: is|'s) )?the name of the currently selected patient$`,
       "i",
     ),
   },

@@ -827,8 +827,26 @@ function staleContextResponse(res, transition) {
 
 function allowsNamedPatientClinicalBind(intent) {
   return (
-    intent === INTENTS.WORKFLOW_ACTION || intent === INTENTS.CLINICAL_ACTION
+    intent === INTENTS.WORKFLOW_ACTION ||
+    intent === INTENTS.CLINICAL_ACTION ||
+    intent === INTENTS.PATIENT_LOOKUP
   );
+}
+
+function formatSelectedPatientReadyMessage(patientRow) {
+  const name = `${patientRow?.first_name || ""} ${patientRow?.last_name || ""}`
+    .trim() || "this patient";
+  const mrn = String(patientRow?.mrn || "").trim() || "—";
+  const dob = patientRow?.dob
+    ? String(patientRow.dob).slice(0, 10)
+    : "—";
+  return [
+    `Selected patient: ${name}`,
+    `MRN: ${mrn}`,
+    `DOB: ${dob}`,
+    "",
+    "Ask about this patient, or continue with an encounter-specific action.",
+  ].join("\n");
 }
 
 function mapPatientSearchOptions(results = []) {
@@ -1498,12 +1516,239 @@ const generateWithHistory = async (req, res) => {
           activeSessionContext = SESSION_CONTEXTS.NONE;
         }
 
+        // Explicit patient selection / lookup on a practice worklist session
+        if (
+          classification.intent === INTENTS.PATIENT_LOOKUP &&
+          !activePatientId
+        ) {
+          const collectionRef =
+            session?.metadata?.lastWorklistCollection || null;
+          let lookupPatientId = null;
+          let lookupEncounterId = bodyEncounterId || null;
+          const namedWl = resolveNamedWorklistTarget({
+            prompt,
+            history: session?.history || historyForClassify || [],
+            collectionRef,
+            clinicalContext: practiceContext,
+          });
+          if (namedWl.status === "worklist_unique" && namedWl.patientId) {
+            lookupPatientId = namedWl.patientId;
+            if (namedWl.encounterId) lookupEncounterId = namedWl.encounterId;
+          } else if (namedWl.status === "worklist_ambiguous") {
+            const ask = formatAmbiguousWorklistAsk(
+              namedWl.matches || [],
+              namedWl.extracted || {},
+            );
+            const savedUserAsk = await saveOwnedChatMessage({
+              sessionId: dbSessionId,
+              userId,
+              role: "user",
+              content: prompt,
+              contextEpoch: activeEpoch,
+            });
+            if (!savedUserAsk) return sessionNotFound(res);
+            const savedAsk = await saveOwnedChatMessage({
+              sessionId: dbSessionId,
+              userId,
+              role: "assistant",
+              content: ask,
+              contextEpoch: activeEpoch,
+            });
+            if (!savedAsk) return sessionNotFound(res);
+            return res.json({
+              success: true,
+              result: ask,
+              sessionId,
+              contextEpoch: activeEpoch,
+              sessionContext: activeSessionContext,
+            });
+          }
+
+          if (!lookupPatientId) {
+            let bindResult;
+            try {
+              bindResult = await bindNamedPatientForClinicalAction({
+                pool,
+                prompt,
+                practiceId,
+                practiceContext,
+                dbSessionId,
+                userId,
+                activeEpoch,
+                bodyEncounterId: lookupEncounterId,
+              });
+            } catch (err) {
+              if (err instanceof AuthorizationError) {
+                return sendAuthError(res, err);
+              }
+              throw err;
+            }
+            if (bindResult.stale) {
+              const latestDb = await getChatSession(dbSessionId, userId);
+              return staleContextResponse(res, {
+                status: 409,
+                message: "Clinical context changed during patient bind",
+                epoch: latestDb ? readDurableEpoch(latestDb) : activeEpoch,
+                patientId: latestDb?.patient_id || null,
+              });
+            }
+            if (bindResult.bound) {
+              clinicalContext = bindResult.clinicalContext;
+              activePatientId = bindResult.activePatientId;
+              activeEpoch = bindResult.activeEpoch;
+              activeSessionContext = bindResult.activeSessionContext;
+              switched = true;
+            } else if (bindResult.named?.status === "ambiguous") {
+              const multiMsg =
+                "Multiple patients found. Please select the correct patient.";
+              return res.json({
+                success: true,
+                message: "Multiple patients found",
+                result: multiMsg,
+                sessionId,
+                options: mapPatientSearchOptions(bindResult.named.results),
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+              });
+            } else if (bindResult.named?.status === "not_found") {
+              return res.json({
+                success: false,
+                message: "No patient found",
+                result:
+                  "No patient found matching that name in your practice.",
+                sessionId,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+              });
+            } else {
+              return res.json({
+                success: true,
+                result:
+                  'Please include the patient name (e.g. "Select patient Matthew Clark") or MRN.',
+                sessionId,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+              });
+            }
+          } else {
+            const nextEpoch = incrementEpoch(activeEpoch);
+            clinicalContext = await authorizePatientInContext(
+              pool,
+              practiceContext,
+              lookupPatientId,
+              {
+                epoch: nextEpoch,
+                encounterId: lookupEncounterId,
+              },
+            );
+            activeSessionContext = deriveSessionContext({
+              patientId: lookupPatientId,
+              encounterId: clinicalContext.encounterId,
+            });
+            const casRow = await compareAndAdvanceContextEpoch({
+              sessionId: dbSessionId,
+              userId,
+              expectedEpoch: activeEpoch,
+              nextEpoch,
+              patientId: lookupPatientId,
+              sessionContext: activeSessionContext,
+              encounterId: clinicalContext.encounterId,
+            });
+            if (!casRow) {
+              const latestDb = await getChatSession(dbSessionId, userId);
+              return staleContextResponse(res, {
+                status: 409,
+                message: "Clinical context changed during patient bind",
+                epoch: latestDb ? readDurableEpoch(latestDb) : activeEpoch,
+                patientId: latestDb?.patient_id || null,
+              });
+            }
+            activePatientId = String(lookupPatientId);
+            activeEpoch = nextEpoch;
+            switched = true;
+          }
+
+          if (activePatientId && hasAuthorizedPatientScope(clinicalContext)) {
+            const demo = await readAuthorizedPatientDemographics(
+              pool,
+              clinicalContext,
+              { recheckOwnership: false },
+            );
+            const ready = formatSelectedPatientReadyMessage(demo);
+            const savedUserSel = await saveOwnedChatMessage({
+              sessionId: dbSessionId,
+              userId,
+              role: "user",
+              content: prompt,
+              contextEpoch: activeEpoch,
+            });
+            if (!savedUserSel) return sessionNotFound(res);
+            const savedSel = await saveOwnedChatMessage({
+              sessionId: dbSessionId,
+              userId,
+              role: "assistant",
+              content: ready,
+              contextEpoch: activeEpoch,
+            });
+            if (!savedSel) return sessionNotFound(res);
+            await updateOwnedSession(sessionId, userId, {
+              patientId: activePatientId,
+              history: [
+                ...(session.history || []),
+                createHistoryTurn({
+                  role: "user",
+                  content: prompt,
+                  contextEpoch: activeEpoch,
+                }),
+                createHistoryTurn({
+                  role: "assistant",
+                  content: ready,
+                  contextEpoch: activeEpoch,
+                }),
+              ],
+              metadata: {
+                ...(session.metadata || {}),
+                practiceId,
+                contextEpoch: activeEpoch,
+                sessionContext: activeSessionContext,
+                encounterId: clinicalContext.encounterId || null,
+                dateOfService: clinicalContext.dateOfService || null,
+              },
+            });
+            await updateChatSession(
+              dbSessionId,
+              {
+                patientId: activePatientId,
+                sessionContext: activeSessionContext,
+                encounterId: clinicalContext.encounterId || null,
+              },
+              userId,
+            );
+            logInfo("session.patient_lookup_bind", {
+              patientId: activePatientId,
+              encounterId: clinicalContext.encounterId || null,
+              hasMrn: Boolean(demo?.mrn),
+            });
+            return res.json({
+              success: true,
+              result: ready,
+              sessionId,
+              patient: projectDemographicPatient(demo),
+              contextEpoch: activeEpoch,
+              sessionContext: activeSessionContext,
+              encounterId: clinicalContext.encounterId || null,
+              dateOfService: clinicalContext.dateOfService || null,
+            });
+          }
+        }
+
         // Patient-required intents without a bound patient → ask to select
         // BULK_ACTION / PRACTICE_WORKFLOW are practice-scoped — do not block.
         // Clinical writes that explicitly name a patient may bind after search.
         if (
           classification.intent !== INTENTS.PRACTICE_WORKFLOW &&
           classification.intent !== INTENTS.BULK_ACTION &&
+          classification.intent !== INTENTS.PATIENT_LOOKUP &&
           !detectBulkMarkSeenIntent(prompt) &&
           !detectBulkSidelistIntent(prompt) &&
           !detectBulkAssignIntent(prompt) &&
@@ -1778,6 +2023,39 @@ const generateWithHistory = async (req, res) => {
 
       req.clinicalContext = clinicalContext;
 
+      // Named identity follow-ups ("Give me MRN for Matthew Clark") may need a
+      // bind when the session is still practice-scoped after a worklist.
+      if (
+        demographicRequest &&
+        !hasAuthorizedPatientScope(clinicalContext)
+      ) {
+        try {
+          const bindForDemo = await bindNamedPatientForClinicalAction({
+            pool,
+            prompt,
+            practiceId,
+            practiceContext,
+            dbSessionId,
+            userId,
+            activeEpoch,
+            bodyEncounterId,
+          });
+          if (bindForDemo.bound) {
+            clinicalContext = bindForDemo.clinicalContext;
+            activePatientId = bindForDemo.activePatientId;
+            activeEpoch = bindForDemo.activeEpoch;
+            activeSessionContext = bindForDemo.activeSessionContext;
+            switched = true;
+            req.clinicalContext = clinicalContext;
+          }
+        } catch (err) {
+          if (err instanceof AuthorizationError) {
+            return sendAuthError(res, err);
+          }
+          logError("demographics.named_bind", err);
+        }
+      }
+
       // Load chart only when patient is authorized — never for NONE/PRACTICE.
       // Demographic questions read one patients row and skip chart, cache, and indexing.
       let patientData = {
@@ -1790,7 +2068,6 @@ const generateWithHistory = async (req, res) => {
       let demographicAnswer = null;
       if (
         demographicRequest &&
-        hasPatientContext &&
         hasAuthorizedPatientScope(clinicalContext)
       ) {
         demographicAnswer = await answerDemographicQuestion(

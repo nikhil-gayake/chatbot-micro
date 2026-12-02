@@ -60,8 +60,13 @@ const ACTION_NAME_STOPWORDS = new Set(
     "doctor",
     "rounding",
     "selected",
+    "select",
     "this",
     "that",
+    "name",
+    "named",
+    "give",
+    "provide",
   ].map((s) => s.toLowerCase()),
 );
 
@@ -95,6 +100,37 @@ function extractPatientQueryDeterministic(message) {
     }
   }
 
+  // "Select patient name Matthew Clark" / "select patient Matthew Clark"
+  const selectPatientName = text.match(
+    /\bselect\s+patient(?:\s+name)?\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
+  );
+  if (selectPatientName) {
+    const first = selectPatientName[1].trim();
+    const last = selectPatientName[2].trim();
+    if (
+      !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
+      !ACTION_NAME_STOPWORDS.has(last.toLowerCase()) &&
+      first.toLowerCase() !== "name"
+    ) {
+      return { name: `${last}, ${first}` };
+    }
+  }
+
+  // "patient name Matthew Clark" / "patient named Matthew Clark"
+  const patientNamePhrase = text.match(
+    /\bpatient\s+(?:name|named)\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
+  );
+  if (patientNamePhrase) {
+    const first = patientNamePhrase[1].trim();
+    const last = patientNamePhrase[2].trim();
+    if (
+      !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
+      !ACTION_NAME_STOPWORDS.has(last.toLowerCase())
+    ) {
+      return { name: `${last}, ${first}` };
+    }
+  }
+
   // "mark Jennifer Robinson as seen" / "Can you mark Jennifer Robinson as seen?"
   const markFirstLast = text.match(
     /\b(?:mark|unseen|seen)\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\s+(?:as\s+)?(?:un)?seen\b/i,
@@ -110,9 +146,24 @@ function extractPatientQueryDeterministic(message) {
     }
   }
 
-  // Broader "First Last" near mark/seen when comma form was absent
+  // "Give me MRN for Matthew Clark" / "MRN for Jennifer Robinson"
+  const identityForName = text.match(
+    /\b(?:mrn|dob|date of birth|age|name)\s+for\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
+  );
+  if (identityForName) {
+    const first = identityForName[1].trim();
+    const last = identityForName[2].trim();
+    if (
+      !ACTION_NAME_STOPWORDS.has(first.toLowerCase()) &&
+      !ACTION_NAME_STOPWORDS.has(last.toLowerCase())
+    ) {
+      return { name: `${last}, ${first}` };
+    }
+  }
+
+  // Broader "First Last" near mark/for — avoid "patient name …" (handled above)
   const firstLastNearAction = text.match(
-    /\b(?:mark|for|patient)\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
+    /\b(?:mark|for)\s+([A-Za-z][A-Za-z'\-]{1,40})\s+([A-Za-z][A-Za-z'\-]{1,40})\b/i,
   );
   if (firstLastNearAction) {
     const first = firstLastNearAction[1].trim();

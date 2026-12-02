@@ -93,6 +93,14 @@ async function fetchFullPatientData(pool, patientId, practiceId) {
     if (e.updated_at)      e.updated_at      = normalizeDateField(e.updated_at);
   });
 
+  // Align chart PATIENT.mrn with worklist (encounters.mrn) when patients.mrn is blank
+  if (!String(patient.mrn || "").trim()) {
+    const fromEncounter = (encounters || []).find(
+      (e) => String(e.mrn || "").trim() !== "",
+    );
+    if (fromEncounter) patient.mrn = String(fromEncounter.mrn).trim();
+  }
+
   // NOTES + TRANSCRIPTS — same practice-scoped encounters only
   const [notes] = await pool.execute(
     `
@@ -245,7 +253,9 @@ function reusableDatabaseChart(chart, context) {
 }
 
 /**
- * One patients-table read for the demographics fast path.
+ * One authorized identity read for the demographics fast path.
+ * MRN source of truth matches Rounding List / worklist: prefer patients.mrn,
+ * else the practice-scoped encounter MRN (selected encounter first, else latest).
  * Caller must already hold a trusted ClinicalContext. Ownership is checked
  * again unless the caller just ran authorizePatientInContext for this same
  * patient and practice (recheckOwnership: false).
@@ -263,14 +273,46 @@ async function readAuthorizedPatientDemographics(pool, clinicalContext, options 
       clinicalContext.practiceId,
     );
   }
+  const encounterId =
+    clinicalContext.encounterId == null || clinicalContext.encounterId === ""
+      ? null
+      : String(clinicalContext.encounterId);
   const [rows] = await pool.execute(
     `
-      SELECT id, first_name, last_name, dob, gender, mrn
-      FROM public.patients
-      WHERE id = ?
+      SELECT
+        p.id,
+        p.first_name,
+        p.last_name,
+        p.dob,
+        p.gender,
+        COALESCE(
+          NULLIF(TRIM(CAST(p.mrn AS TEXT)), ''),
+          (
+            SELECT NULLIF(TRIM(CAST(e.mrn AS TEXT)), '')
+            FROM public.encounters e
+            INNER JOIN public.locations l ON l.id = e.location_id
+            WHERE e.patient_id = p.id
+              AND l.practice_id = ?
+              AND COALESCE(e.is_delete, false) = false
+              AND e.mrn IS NOT NULL
+              AND TRIM(CAST(e.mrn AS TEXT)) <> ''
+            ORDER BY
+              CASE WHEN ?::uuid IS NOT NULL AND e.id = ?::uuid THEN 0 ELSE 1 END,
+              e.date_of_service DESC NULLS LAST,
+              e.created_at DESC NULLS LAST
+            LIMIT 1
+          )
+        ) AS mrn
+      FROM public.patients p
+      WHERE p.id = ?
       LIMIT 1
     `,
-    [clinicalContext.patientId],
+    [
+      clinicalContext.practiceId,
+      encounterId,
+      encounterId,
+      clinicalContext.patientId,
+    ],
   );
   return rows?.[0] || null;
 }
