@@ -314,6 +314,99 @@ function isOtherPhysicianToken(name) {
   );
 }
 
+/**
+ * Date / worklist vocabulary that must never become physicianName.
+ * Fixes: "list of patients for today DOS" → physician "today dos".
+ */
+function isWorklistPhysicianNameNoise(name) {
+  const raw = String(name || "")
+    .toLowerCase()
+    .replace(/\./g, "")
+    .trim();
+  if (!raw) return true;
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+
+  const STOP = new Set([
+    "today",
+    "todays",
+    "yesterday",
+    "tomorrow",
+    "dos",
+    "date",
+    "dates",
+    "dated",
+    "service",
+    "patient",
+    "patients",
+    "encounter",
+    "encounters",
+    "visit",
+    "visits",
+    "list",
+    "lists",
+    "note",
+    "notes",
+    "worklist",
+    "unseen",
+    "seen",
+    "unassigned",
+    "assigned",
+    "sidelist",
+    "sidelisted",
+    "unsigned",
+    "pending",
+    "all",
+    "any",
+    "the",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "me",
+    "myself",
+    "a",
+    "an",
+    "of",
+    "with",
+    "from",
+    "on",
+    "to",
+    "and",
+    "or",
+    "jan",
+    "january",
+    "feb",
+    "february",
+    "mar",
+    "march",
+    "apr",
+    "april",
+    "may",
+    "jun",
+    "june",
+    "jul",
+    "july",
+    "aug",
+    "august",
+    "sep",
+    "sept",
+    "september",
+    "oct",
+    "october",
+    "nov",
+    "november",
+    "dec",
+    "december",
+  ]);
+
+  // Reject when any token is a date/worklist stopword or numeric fragment
+  return tokens.some(
+    (t) => STOP.has(t) || /^\d+$/.test(t) || /^\d{1,2}[\/\-]\d{1,2}/.test(t),
+  );
+}
+
 function isOtherPhysiciansPhrase(lower) {
   return (
     /\banother\s+(physician|provider|doctor)s?\b/.test(lower) ||
@@ -567,6 +660,9 @@ function detectPracticeWorklistIntent(prompt) {
     filters.limit = clampLimit(Number(pageN[1]));
   }
 
+  // Physician name from explicit assignment language.
+  // "for today DOS" / "for today's date" must NOT become physicianName —
+  // those tokens are rejected by isWorklistPhysicianNameNoise.
   const drMatch = lower.match(
     /\b(?:assign(?:ed)?\s+to|for|(?:physician|provider|doctor)\s+is)\s+(?:dr\.?\s+)?([a-z][a-z.'\-]+(?:\s+[a-z][a-z.'\-]+)?)\b/i,
   );
@@ -582,6 +678,9 @@ function detectPracticeWorklistIntent(prompt) {
       filters.mineOnly = false;
       filters.physicianName = null;
       filters.assignment = ASSIGNMENT_FILTER.ASSIGNED;
+    } else if (isWorklistPhysicianNameNoise(name)) {
+      // Date / DOS / worklist vocabulary is never a physician filter
+      filters.physicianName = null;
     } else if (!filters.otherPhysiciansOnly) {
       filters.physicianName = name;
       filters.assignment = ASSIGNMENT_FILTER.ASSIGNED;
@@ -846,6 +945,9 @@ function sanitizeWorklistFilters(filters) {
     next.providerId = null;
     next.assignment = ASSIGNMENT_FILTER.ASSIGNED;
   }
+  if (isWorklistPhysicianNameNoise(next.physicianName)) {
+    next.physicianName = null;
+  }
   if (next.patientId) {
     if (!isUuid(next.patientId)) {
       throw new AuthorizationError(400, "Invalid patient ID");
@@ -984,7 +1086,19 @@ function mergeWorklistFilters(previousFilter, detectedFilter) {
     merged.providerId = null;
     merged.assignment = ASSIGNMENT_FILTER.ASSIGNED;
   } else if (detected.physicianName) {
-    merged.physicianName = detected.physicianName;
+    merged.physicianName = isWorklistPhysicianNameNoise(detected.physicianName)
+      ? null
+      : detected.physicianName;
+  } else if (
+    !detected.mineOnly &&
+    !detected.otherPhysiciansOnly &&
+    !prev.mineOnly &&
+    !prev.otherPhysiciansOnly
+  ) {
+    // Fresh practice-wide ask without physician → do not inherit a stale
+    // named physician filter from an earlier worklist in this session.
+    merged.physicianName = null;
+    merged.providerId = null;
   }
 
   // Non-pagination filter changes restart at the first page.
