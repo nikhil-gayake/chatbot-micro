@@ -189,6 +189,14 @@ function detectClinicalSummaryExtractionIntent(prompt) {
   // note extraction — pastes often contain "medications", "labs", "what", "show".
   try {
     const {
+      detectSaveStickyNoteIntent,
+    } = require("./stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return null;
+  } catch {
+    /* continue if sticky detector unavailable */
+  }
+  try {
+    const {
       detectSaveClinicalNoteDraftIntent,
     } = require("./clinicalNoteDraftAction");
     if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
@@ -223,6 +231,14 @@ function detectBulkClinicalSummaryExtractionIntent(prompt) {
     .toLowerCase()
     .trim();
   if (!lower) return null;
+  try {
+    const {
+      detectSaveStickyNoteIntent,
+    } = require("./stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return null;
+  } catch {
+    /* continue if sticky detector unavailable */
+  }
   try {
     const {
       detectSaveClinicalNoteDraftIntent,

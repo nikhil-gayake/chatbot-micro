@@ -23,7 +23,12 @@ const pass = (name, ok, detail) => {
 const aiChatEngine = require("../services/aiChatEngine");
 aiChatEngine.runChatEngine = async (prompt) => {
   const p = String(prompt || "");
-  if (/IMC CONSULT NOTE STRUCTURE/i.test(p) || /imc_consult_note/i.test(p)) {
+  if (
+    /IMC CONSULT NOTE STRUCTURE/i.test(p) ||
+    /imc_consult_note/i.test(p) ||
+    /PENDING Sticky Note/i.test(p) ||
+    /Laboratory and Imaging Results/i.test(p)
+  ) {
     return [
       "Chief Complaint",
       "Stroke evaluation.",
@@ -76,8 +81,14 @@ const {
   looksLikeRawClinicalPaste,
   evaluateClinicalIdentityMatch,
   previewClinicalNoteDraftSave,
-  METHOD_NAME,
+  METHOD_NAME: DRAFT_METHOD,
 } = require("../services/actions/clinicalNoteDraftAction");
+const {
+  detectSaveStickyNoteIntent,
+  previewStickyNoteSave,
+  METHOD_NAME: STICKY_METHOD,
+  NOTE_TYPE_IMC,
+} = require("../services/actions/stickyNoteSaveAction");
 const {
   detectNoteRetrievalRequest,
 } = require("../services/clinicalNoteRetrieval");
@@ -85,7 +96,11 @@ const {
   ensureSaveClinicalNoteDraftMethod,
 } = require("../services/apiMethods/methods/saveClinicalNoteDraftMethod");
 const {
+  ensureSaveEncounterStickyNoteMethod,
+} = require("../services/apiMethods/methods/saveEncounterStickyNoteMethod");
+const {
   prepareMethodCall,
+  clearMethodsForTests,
 } = require("../services/apiMethods/methodRegistry");
 
 const practiceA = "11111111-1111-4111-8111-111111111111";
@@ -159,6 +174,8 @@ function memoryPool(patientRow = null) {
 }
 
 async function main() {
+  clearMethodsForTests();
+  ensureSaveEncounterStickyNoteMethod();
   ensureSaveClinicalNoteDraftMethod();
 
   const rawClinical = [
@@ -178,13 +195,14 @@ async function main() {
     "- Continue Warfarin 2.5 mg daily",
   ].join("\n");
 
-  // 1) Raw clinical text + Create IMC
+  // 1) Raw clinical text + Create IMC → Sticky API (not draft)
   const sameMsg = `${rawClinical}\n\nCreate a IMC Consult Note`;
   pass(
-    "1 raw text + Create IMC → draft intent (not retrieval)",
-    Boolean(detectSaveClinicalNoteDraftIntent(sameMsg)) &&
+    "1 raw text + Create IMC → sticky intent (not retrieval/draft)",
+    Boolean(detectSaveStickyNoteIntent(sameMsg)?.matched) &&
+      detectSaveClinicalNoteDraftIntent(sameMsg) == null &&
       detectNoteRetrievalRequest(sameMsg) === false &&
-      classifyIntentDeterministic(sameMsg).methodName === METHOD_NAME,
+      classifyIntentDeterministic(sameMsg).methodName === STICKY_METHOD,
   );
 
   // 2) Same message variants
@@ -202,8 +220,9 @@ async function main() {
   for (const phrase of phrases) {
     const p = `${rawClinical}\n\n${phrase}`;
     if (
-      !detectSaveClinicalNoteDraftIntent(p) ||
-      classifyIntentDeterministic(p).methodName !== METHOD_NAME
+      !detectSaveStickyNoteIntent(p)?.matched ||
+      detectSaveClinicalNoteDraftIntent(p) ||
+      classifyIntentDeterministic(p).methodName !== STICKY_METHOD
     ) {
       phraseOk = false;
       pass(`2 phrase fails: ${phrase}`, false);
@@ -211,7 +230,7 @@ async function main() {
     }
   }
   if (phraseOk) {
-    pass("2 all IMC create phrase variants route to draft method", true);
+    pass("2 all IMC create phrase variants route to sticky method", true);
   }
 
   // 3) Raw text prior turn, command next turn
@@ -227,11 +246,11 @@ async function main() {
     `factsLen=${priorFacts.length}`,
   );
 
-  const preparedFollowUp = await prepareMethodCall(METHOD_NAME, {
+  const preparedFollowUp = await prepareMethodCall(STICKY_METHOD, {
     clinicalContext: ctx(),
     payload: {
       hintPrompt: "Create a IMC Consult Note",
-      noteType: "imc_consult_note",
+      noteType: NOTE_TYPE_IMC,
     },
     history: [{ role: "user", content: rawClinical }],
     pool: memoryPool(),
@@ -249,7 +268,7 @@ async function main() {
     }),
   );
 
-  // 4) Patient + encounter both selected → preview confirm
+  // 4) Patient + encounter both selected → sticky preview confirm
   const matchingPrompt = [
     "Create an IMC Consult Note",
     "",
@@ -260,29 +279,28 @@ async function main() {
     "Assessment: migraine.",
     "Plan: follow up.",
   ].join("\n");
-  const previewOk = await previewClinicalNoteDraftSave(memoryPool(), ctx(), {
+  const previewOk = await previewStickyNoteSave(memoryPool(), ctx(), {
     encounterId,
-    noteType: detectNoteType(matchingPrompt),
     clinicalFacts: extractClinicalFactsFromPrompt(matchingPrompt),
     hintPrompt: matchingPrompt,
   });
   pass(
-    "4 patient+encounter selected → draft preview (confirm), correct ids",
+    "4 patient+encounter selected → sticky preview (confirm), correct ids",
     previewOk.ok &&
       !previewOk.noop &&
-      previewOk.payload?.noteType === "imc_consult_note" &&
+      previewOk.payload?.note_type === NOTE_TYPE_IMC &&
       String(previewOk.payload?.encounterId) === encounterId &&
       /confirm/i.test(previewOk.previewText) &&
-      /Chief Complaint/i.test(previewOk.payload?.draftText || ""),
+      /Chief Complaint/i.test(previewOk.payload?.raw_transcript || ""),
     previewOk.previewText?.slice(0, 140),
   );
 
   // 5) Patient selected, encounter missing → ask encounter (needsInput)
-  const preparedNoEnc = await prepareMethodCall(METHOD_NAME, {
+  const preparedNoEnc = await prepareMethodCall(STICKY_METHOD, {
     clinicalContext: ctx({ encounterId: null }),
     payload: {
       hintPrompt: matchingPrompt,
-      noteType: "imc_consult_note",
+      noteType: NOTE_TYPE_IMC,
       clinicalFacts: extractClinicalFactsFromPrompt(matchingPrompt),
     },
     history: [],
@@ -303,10 +321,10 @@ async function main() {
     }),
   );
 
-  // 6) No patient — create intent still detected; controller uses create-specific ask
+  // 6) No patient — create intent still detected as sticky workflow
   pass(
-    "6 no-patient create intent still classified as draft workflow",
-    classifyIntentDeterministic(sameMsg).methodName === METHOD_NAME &&
+    "6 no-patient create intent still classified as sticky workflow",
+    classifyIntentDeterministic(sameMsg).methodName === STICKY_METHOD &&
       classifyIntentDeterministic(sameMsg).intent === INTENTS.WORKFLOW_ACTION,
   );
 
@@ -322,12 +340,13 @@ async function main() {
     patientSwitchNeedsEpoch.type === "stale",
   );
 
-  // 8) Large raw clinical text still create
+  // 8) Large raw clinical text still create via sticky
   const large = `${"Date BP HR Temp\n10/23/2026 120/80 72 98.6\n".repeat(60)}\n${rawClinical}\nCreate a IMC Consult Note`;
   pass(
-    "8 large raw clinical paste + create still draft workflow",
-    Boolean(detectSaveClinicalNoteDraftIntent(large)) &&
-      classifyIntentDeterministic(large).methodName === METHOD_NAME,
+    "8 large raw clinical paste + create still sticky workflow",
+    Boolean(detectSaveStickyNoteIntent(large)?.matched) &&
+      detectSaveClinicalNoteDraftIntent(large) == null &&
+      classifyIntentDeterministic(large).methodName === STICKY_METHOD,
   );
 
   // 9) Unrelated patient name in paste vs selected Madison/Jennifer
@@ -371,12 +390,11 @@ async function main() {
     labeledMismatch.ok === false,
   );
 
-  const previewMismatch = await previewClinicalNoteDraftSave(
+  const previewMismatch = await previewStickyNoteSave(
     memoryPool(),
     ctx(),
     {
       encounterId,
-      noteType: "imc_consult_note",
       clinicalFacts: extractClinicalFactsFromPrompt(ronaldPaste),
       hintPrompt: ronaldPaste,
     },
@@ -394,39 +412,39 @@ async function main() {
     "Patient Name: Robinson, Jennifer",
     "Chief complaint: headache only. No exam documented.",
   ].join("\n");
-  const sparsePreview = await previewClinicalNoteDraftSave(memoryPool(), ctx(), {
+  const sparsePreview = await previewStickyNoteSave(memoryPool(), ctx(), {
     encounterId,
-    noteType: "imc_consult_note",
     clinicalFacts: extractClinicalFactsFromPrompt(sparse),
     hintPrompt: sparse,
   });
   pass(
-    "10 missing HPI/ROS/exam still yields structured IMC draft preview",
+    "10 missing HPI/ROS/exam still yields structured IMC sticky preview",
     sparsePreview.ok &&
       !sparsePreview.noop &&
-      /Not provided/i.test(sparsePreview.payload?.draftText || "") &&
-      /Chief Complaint/i.test(sparsePreview.payload?.draftText || ""),
+      /Not provided/i.test(sparsePreview.payload?.raw_transcript || "") &&
+      /Chief Complaint/i.test(sparsePreview.payload?.raw_transcript || ""),
   );
 
-  // 11) Generated note preview asks confirm
+  // 11) Generated sticky preview asks confirm
   pass(
-    "11 generated note preview asks explicit confirm",
-    /Reply "confirm" to save this draft/i.test(previewOk.previewText || ""),
+    "11 generated sticky preview asks explicit confirm",
+    /Reply "confirm" to create this Pending Sticky Note/i.test(
+      previewOk.previewText || "",
+    ),
   );
 
-  // 12) Successful draft payload targets correct encounter (save API args)
+  // 12) Successful sticky payload targets correct encounter (sticky API args)
   pass(
-    "12 draft payload patient/encounter/noteType for save API",
+    "12 sticky payload encounter/note_type/action for sticky API",
     previewOk.payload?.encounterId === encounterId &&
-      previewOk.payload?.noteType === "imc_consult_note" &&
-      previewOk.payload?.status === "Draft" &&
-      previewOk.payload?.is_finalize === false &&
-      previewOk.payload?.trigger_summary === false,
+      previewOk.payload?.note_type === NOTE_TYPE_IMC &&
+      previewOk.payload?.action === "pend" &&
+      previewOk.payload?.is_autosave === false,
     JSON.stringify({
       encounterId: previewOk.payload?.encounterId,
-      noteType: previewOk.payload?.noteType,
-      status: previewOk.payload?.status,
-      finalize: previewOk.payload?.is_finalize,
+      note_type: previewOk.payload?.note_type,
+      action: previewOk.payload?.action,
+      is_autosave: previewOk.payload?.is_autosave,
     }),
   );
 
@@ -438,10 +456,13 @@ async function main() {
 
   // 14) Retrieval still independent
   pass(
-    "14 retrieval request still retrieval (not create draft)",
+    "14 retrieval request still retrieval (not create sticky/draft)",
     detectNoteRetrievalRequest("Provide the IMC consult note for this encounter") ===
       true &&
       detectSaveClinicalNoteDraftIntent(
+        "Provide the IMC consult note for this encounter",
+      ) == null &&
+      detectSaveStickyNoteIntent(
         "Provide the IMC consult note for this encounter",
       ) == null,
   );
@@ -460,11 +481,24 @@ async function main() {
   ].join("\n");
   const detChrome = classifyIntentDeterministic(chromeAndCaseSummary);
   pass(
-    "R1 reproduction paste routes to save_encounter_clinical_note_draft (not encounter list)",
-    detChrome.methodName === METHOD_NAME &&
+    "R1 reproduction paste routes to save_encounter_sticky_note (not encounter list/draft)",
+    detChrome.methodName === STICKY_METHOD &&
       detChrome.intent === INTENTS.WORKFLOW_ACTION &&
       detChrome.intent !== INTENTS.ENCOUNTER_LIST,
     JSON.stringify({ intent: detChrome.intent, method: detChrome.methodName }),
+  );
+
+  // Progress note draft path remains available
+  pass(
+    "R2 progress note still uses clinical note draft method",
+    Boolean(
+      detectSaveClinicalNoteDraftIntent(
+        "Generate a progress note and save without signing",
+      ),
+    ) &&
+      classifyIntentDeterministic(
+        "Generate a progress note and save without signing",
+      ).methodName === DRAFT_METHOD,
   );
 
   // Encounter-only recovers patient

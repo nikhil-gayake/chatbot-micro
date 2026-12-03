@@ -29,8 +29,15 @@ const {
   evaluateClinicalIdentityMatch,
   resolveEncounterTargetForWrite,
   previewClinicalNoteDraftSave,
-  METHOD_NAME,
+  METHOD_NAME: DRAFT_METHOD,
 } = require("../services/actions/clinicalNoteDraftAction");
+const {
+  detectSaveStickyNoteIntent,
+  METHOD_NAME: STICKY_METHOD,
+} = require("../services/actions/stickyNoteSaveAction");
+const {
+  ensureSaveEncounterStickyNoteMethod,
+} = require("../services/apiMethods/methods/saveEncounterStickyNoteMethod");
 const {
   detectClinicalSummaryExtractionIntent,
   detectBulkClinicalSummaryExtractionIntent,
@@ -172,14 +179,16 @@ function memoryPool(patientRow) {
 
 async function main() {
   ensureSaveClinicalNoteDraftMethod();
+  ensureSaveEncounterStickyNoteMethod();
 
-  // 1) New IMC note generation with raw text (must NOT be extract)
+  // 1) New IMC note generation with raw text (must NOT be extract / draft)
   const genPaste = `${rawJean}${nl}${nl}Generate IMC Consult Note for this patient`;
   const det1 = classifyIntentDeterministic(genPaste);
   pass(
-    "1 generate IMC with paste → draft, not extract",
-    Boolean(detectSaveClinicalNoteDraftIntent(genPaste)) &&
-      det1.methodName === METHOD_NAME &&
+    "1 generate IMC with paste → sticky, not extract/draft",
+    Boolean(detectSaveStickyNoteIntent(genPaste)?.matched) &&
+      detectSaveClinicalNoteDraftIntent(genPaste) == null &&
+      det1.methodName === STICKY_METHOD &&
       detectClinicalSummaryExtractionIntent(genPaste) == null &&
       detectBulkClinicalSummaryExtractionIntent(genPaste) == null,
     JSON.stringify({
@@ -283,7 +292,7 @@ async function main() {
     encounterId: null,
     epoch: 1,
   });
-  const preparedNoEnc = await prepareMethodCall(METHOD_NAME, {
+  const preparedNoEnc = await prepareMethodCall(STICKY_METHOD, {
     clinicalContext: ctxPatientOnly,
     payload: {
       hintPrompt: "Generate IMC Consult Note for this patient",

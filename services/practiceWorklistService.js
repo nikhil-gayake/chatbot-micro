@@ -370,6 +370,14 @@ function detectPracticeWorklistIntent(prompt) {
       detectSaveClinicalNoteDraftIntent,
       looksLikeRawClinicalPaste,
     } = require("./actions/clinicalNoteDraftAction");
+    try {
+      const {
+        detectSaveStickyNoteIntent,
+      } = require("./actions/stickyNoteSaveAction");
+      if (detectSaveStickyNoteIntent(prompt)?.matched) return null;
+    } catch {
+      /* optional */
+    }
     if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
 
     // Large clinical pastes are not worklist asks unless the instruction

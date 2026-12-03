@@ -384,16 +384,22 @@ async function main() {
     detectSummarizeStickyIntent(generateSavePrompt) == null,
   );
 
-  // 3 prepare + named note type IS create/draft; bare prepare without note is not
+  // 3 prepare + named note type IS create/draft; IMC consult uses sticky method;
+  // bare prepare without note is not draft
+  const {
+    detectSaveStickyNoteIntent,
+  } = require("../services/actions/stickyNoteSaveAction");
   pass(
-    "3 prepare progress/IMC note is draft intent; bare prepare is not",
+    "3 prepare progress is draft; IMC consult is sticky; bare prepare is not",
     Boolean(
       detectSaveClinicalNoteDraftIntent(
         "Prepare a progress note for this patient",
       ),
     ) &&
+      detectSaveClinicalNoteDraftIntent("Prepare an IMC consultation note") ==
+        null &&
       Boolean(
-        detectSaveClinicalNoteDraftIntent("Prepare an IMC consultation note"),
+        detectSaveStickyNoteIntent("Prepare an IMC consultation note")?.matched,
       ) &&
       detectSaveClinicalNoteDraftIntent("Prepare the patient for PT evaluation") ==
         null,

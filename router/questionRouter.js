@@ -556,6 +556,26 @@ function classifyIntentDeterministic(prompt) {
   const text = String(prompt || "");
   const lower = text.toLowerCase();
 
+  // Sticky Note create before clinical-note draft and before bulk / worklist.
+  try {
+    const {
+      detectSaveStickyNoteIntent,
+      METHOD_NAME: SAVE_STICKY_METHOD,
+      NOTE_TYPE_IMC,
+    } = require("../services/actions/stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(text)?.matched) {
+      return createIntentResult({
+        intent: INTENTS.WORKFLOW_ACTION,
+        source: "rules",
+        methodName: SAVE_STICKY_METHOD,
+        methodPayload: { noteType: NOTE_TYPE_IMC },
+        nextAction: "route_method",
+      });
+    }
+  } catch {
+    // keep classifying if sticky detector unavailable
+  }
+
   // Create/generate IMC/clinical note draft MUST run before bulk / worklist
   // detectors. Large clinical pastes often contain "unassigned", "show list",
   // "looking for encounter", or "Case summary:" which otherwise steal the turn
@@ -1133,12 +1153,14 @@ Rules:
 - "duplicate this encounter" / "create a copy of this encounter" → WORKFLOW_ACTION with methodName duplicate_encounter (preview+confirm; shell only, not a chart clone).
 - "sign this encounter" / "Sign Notes for this patient" → WORKFLOW_ACTION with methodName sign_encounter_notes (encounter-level is_signed_notes; NOT clinical Final / NoteEditor signature).
 - Free-form "draft a soap note" without sticky digest → NOTE.
-- "Create / Generate / Prepare / Convert / Genreate (typo) an IMC Consult Note" (with or without pasted clinical text, including "for this patient") → WORKFLOW_ACTION with methodName save_encounter_clinical_note_draft. NEVER PRACTICE_WORKFLOW / BULK_ACTION / ENCOUNTER_LIST / extract_clinical_facts_from_summaries merely because the paste contains "patient", "encounter", "medications", "labs", "what", "show", "consult", or "generate".
-- "Summarize this clinical document into an IMC Consult Note" → same draft method (not note retrieval, not worklist, not summarized-note extraction).
+- "Create a Sticky Note" / "Add this as a Sticky Note" / "Generate an IMC Consult Note and save it as a Sticky Note" / "Save this consultation as a Sticky Note" → WORKFLOW_ACTION with methodName save_encounter_sticky_note (Pending Sticky only; preview+confirm). NEVER save_encounter_clinical_note_draft, NEVER summarize_encounter_sticky_note, NEVER PRACTICE_WORKFLOW / BULK_ACTION.
+- "Create / Generate / Prepare / Convert / Genreate (typo) an IMC Consult Note" (with or without pasted clinical text, including "for this patient") → WORKFLOW_ACTION with methodName save_encounter_sticky_note (Pending Sticky via existing Sticky Note API). NEVER save_encounter_clinical_note_draft, NEVER PRACTICE_WORKFLOW / BULK_ACTION / ENCOUNTER_LIST / extract_clinical_facts_from_summaries merely because the paste contains "patient", "encounter", "medications", "labs", "what", "show", "consult", or "generate".
+- "Generate a consultation note from the above information" / "Convert this clinical text into a consult note" / "Prepare an IMC consultation note" / "Summarize this clinical document into an IMC Consult Note" → same sticky method (not draft, not note retrieval, not worklist).
+- "Generate a progress note / SOAP note / clinical note" (non-consult) without sticky wording → WORKFLOW_ACTION with methodName save_encounter_clinical_note_draft.
 - "extract medications from this summarized note" → WORKFLOW_ACTION / CLINICAL_READ with methodName extract_clinical_facts_from_summaries (existing note only — never for Generate IMC).
 - "Provide me a list of patients for 12/02/2026" / "show today's unassigned encounters" → PRACTICE_WORKFLOW.
-- "Show me the patient's existing consultation note" → NOTE / clinical note retrieval (not create draft, not worklist).
-- "patient Walter Lashar DOS 2026-12-03" after a note-create ask → continue save_encounter_clinical_note_draft with that patient/encounter (not extraction).
+- "Show me the patient's existing consultation note" → NOTE / clinical note retrieval (not create sticky, not worklist).
+- "patient Walter Lashar DOS 2026-12-03" after an IMC/sticky create ask → continue save_encounter_sticky_note with that patient/encounter (not extraction).
 - "Select this DOS 2026-12-01" when a patient is already selected → encounter bind for THAT patient only (never PRACTICE_WORKFLOW / practice-wide list / WORKFLOW_ACTION write).
 - "Select this encounter" / "select this one" / "use this encounter" / "work with this encounter" / "open this encounter in Tia" → CLINICAL_QA (session encounter-context bind only). NEVER WORKFLOW_ACTION / CLINICAL_ACTION / ActionGateway / chart write refuse. Not PRACTICE_WORKFLOW.
 - "Use Madison Hill's encounter from December 1" → same encounter-context bind (patient-scoped), not a practice worklist.
@@ -1218,33 +1240,62 @@ async function classifyIntent(prompt, options = {}) {
 
   let result = null;
 
-  // Deterministic create/generate draft wins over Gemini. Large pastes often
-  // contain "encounter list" tip chrome / "Case summary:" sections that cause
-  // the LLM to mis-label the turn as ENCOUNTER_LIST or NOTE.
+  // Deterministic Sticky Note create wins over Gemini and over clinical draft.
   try {
     const {
-      detectSaveClinicalNoteDraftIntent,
-      detectNoteType,
-      METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
-    } = require("../services/actions/clinicalNoteDraftAction");
-    if (detectSaveClinicalNoteDraftIntent(prompt)) {
+      detectSaveStickyNoteIntent,
+      METHOD_NAME: SAVE_STICKY_METHOD,
+      NOTE_TYPE_IMC,
+    } = require("../services/actions/stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(prompt)?.matched) {
       result = createIntentResult({
         intent: INTENTS.WORKFLOW_ACTION,
         confidence: 0.95,
-        reason: "deterministic create/save clinical note draft",
+        reason: "deterministic create/save sticky note",
         source: "rules",
-        methodName: SAVE_NOTE_DRAFT_METHOD,
-        methodPayload: { noteType: detectNoteType(prompt) },
+        methodName: SAVE_STICKY_METHOD,
+        methodPayload: { noteType: NOTE_TYPE_IMC },
         nextAction: "route_method",
         ambiguous: false,
       });
-      logInfo("intent.create_note_draft", {
+      logInfo("intent.create_sticky_note", {
         intent: result.intent,
         methodName: result.methodName,
       });
     }
   } catch {
-    // fall through to Gemini / other rules
+    // fall through
+  }
+
+  // Deterministic create/generate draft wins over Gemini. Large pastes often
+  // contain "encounter list" tip chrome / "Case summary:" sections that cause
+  // the LLM to mis-label the turn as ENCOUNTER_LIST or NOTE.
+  if (!result) {
+    try {
+      const {
+        detectSaveClinicalNoteDraftIntent,
+        detectNoteType,
+        METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
+      } = require("../services/actions/clinicalNoteDraftAction");
+      if (detectSaveClinicalNoteDraftIntent(prompt)) {
+        result = createIntentResult({
+          intent: INTENTS.WORKFLOW_ACTION,
+          confidence: 0.95,
+          reason: "deterministic create/save clinical note draft",
+          source: "rules",
+          methodName: SAVE_NOTE_DRAFT_METHOD,
+          methodPayload: { noteType: detectNoteType(prompt) },
+          nextAction: "route_method",
+          ambiguous: false,
+        });
+        logInfo("intent.create_note_draft", {
+          intent: result.intent,
+          methodName: result.methodName,
+        });
+      }
+    } catch {
+      // fall through to Gemini / other rules
+    }
   }
 
   if (!result && useGemini) {

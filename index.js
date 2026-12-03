@@ -30,8 +30,7 @@ const defaultOrigins = [
   "http://127.0.0.1:3000",
   "https://tiamdplus.databin.in",
   "https://stg.tiamdplus.databin.in",
-  "https://stg-my.tiamd.com",
-  "https://stg-my.tiamd.com/"
+  "https://stg-my.tiamd.com"
 ];
 
 const envOrigins = String(process.env.CORS_ORIGINS || "")
@@ -41,35 +40,15 @@ const envOrigins = String(process.env.CORS_ORIGINS || "")
 
 const allowedOrigins = new Set([...defaultOrigins, ...envOrigins]);
 
-// app.use(
-//   cors({
-//     origin(origin, callback) {
-//       // Non-browser clients (no Origin) — allow; browser must match allowlist
-//       if (!origin) return callback(null, true);
-//       if (allowedOrigins.has(origin)) return callback(null, true);
-//       return callback(new Error("CORS_NOT_ALLOWED"));
-//     },
-//     credentials: true,
-//     allowedHeaders: [
-//       "Content-Type",
-//       "Authorization",
-//       "X-Request-Id",
-//       "X-Practice-Id",
-//       "X-Location-Id",
-//       "X-Fo-Location-Id",
-//     ],
-//     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-//   }),
-// );
-
-
-// --------------------------------------------------
-// CORS — Allow ALL origins
-// --------------------------------------------------
 app.use(
   cors({
-    origin: "*",
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    origin(origin, callback) {
+      // Non-browser clients (no Origin) — allow; browser must match allowlist
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.has(origin)) return callback(null, true);
+      return callback(new Error("CORS_NOT_ALLOWED"));
+    },
+    credentials: true,
     allowedHeaders: [
       "Content-Type",
       "Authorization",
@@ -78,7 +57,8 @@ app.use(
       "X-Location-Id",
       "X-Fo-Location-Id",
     ],
-  })
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  }),
 );
 
 app.use(

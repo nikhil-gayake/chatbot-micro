@@ -249,7 +249,9 @@ const CREATE_NOTE_VERB_ALT =
 
 /**
  * Detect generate/save/update clinical note draft write intents.
- * "Create / Generate / Prepare / Convert … IMC Consult Note" DOES match.
+ * IMC Consult / consultation-note generation is handled by
+ * save_encounter_sticky_note (detectSaveStickyNoteIntent) — not this method.
+ * Progress / SOAP / generic clinical note drafts still match here.
  * Bare "summarize the note" / retrieval-only must NOT match.
  */
 function detectSaveClinicalNoteDraftIntent(prompt) {
@@ -257,6 +259,16 @@ function detectSaveClinicalNoteDraftIntent(prompt) {
     .toLowerCase()
     .trim();
   if (!lower) return null;
+
+  // Sticky Note create is a separate method — never steal those prompts
+  try {
+    const {
+      detectSaveStickyNoteIntent,
+    } = require("./stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return null;
+  } catch {
+    // sticky detector optional during partial loads
+  }
 
   const hasNote = CREATEABLE_NOTE_TYPE_RE.test(lower);
   if (!hasNote) return null;
@@ -586,6 +598,8 @@ function extractIdentityHintsFromClinicalText(text) {
     fullName: null,
     mrn: null,
     dob: null,
+    age: null,
+    gender: null,
   };
 
   const mrnMatch = raw.match(
@@ -597,6 +611,25 @@ function extractIdentityHintsFromClinicalText(text) {
     /\b(?:dob|date\s*of\s*birth)\s*[:\-]?\s*([0-9]{1,4}[\/\-][0-9]{1,2}[\/\-][0-9]{1,4})/i,
   );
   if (dobMatch) hints.dob = String(dobMatch[1] || "").trim();
+
+  const ageLabeled = raw.match(/\bage\s*[:\-]?\s*(\d{1,3})\b/i);
+  if (ageLabeled) {
+    const age = Number(ageLabeled[1]);
+    if (Number.isFinite(age) && age > 0 && age < 130) hints.age = age;
+  }
+
+  const genderLabeled = raw.match(
+    /\b(?:sex|gender)\s*[:\-]?\s*(male|female|m|f|man|woman)\b/i,
+  );
+  if (genderLabeled) {
+    const g = String(genderLabeled[1] || "").toLowerCase();
+    hints.gender =
+      g === "m" || g === "male" || g === "man"
+        ? "Male"
+        : g === "f" || g === "female" || g === "woman"
+          ? "Female"
+          : null;
+  }
 
   const nameMatch =
     raw.match(/\bpatient\s*name\s*[:\-]\s*([^\n\r]+)/i) ||
@@ -618,11 +651,11 @@ function extractIdentityHintsFromClinicalText(text) {
 
   // High-confidence clinical intro: "Ronald C Oster is a 79-year-old male…"
   // or after "Case summary:" — never used to switch patients, only to block.
-  if (!hints.fullName) {
-    const intro = raw.match(
-      /(?:^|\n)\s*(?:case\s+summary\s*[:\-]?\s*)?([A-Z][a-z]+(?:\s+[A-Z]\.?)?(?:\s+[A-Z][a-z]+)+)\s+is\s+an?\s+\d{1,3}[\s-]*year[\s-]*old\b/m,
-    );
-    if (intro) {
+  const intro = raw.match(
+    /(?:^|\n)\s*(?:case\s+summary\s*[:\-]?\s*)?([A-Z][a-z]+(?:\s+[A-Z]\.?)?(?:\s+[A-Z][a-z]+)+)\s+is\s+an?\s+(\d{1,3})[\s-]*year[\s-]*old(?:\s+(male|female|man|woman|boy|girl))?\b/m,
+  );
+  if (intro) {
+    if (!hints.fullName) {
       const name = String(intro[1] || "")
         .replace(/\s+/g, " ")
         .trim();
@@ -635,10 +668,115 @@ function extractIdentityHintsFromClinicalText(text) {
         hints.fullName = name;
       }
     }
+    if (hints.age == null && intro[2]) {
+      const age = Number(intro[2]);
+      if (Number.isFinite(age) && age > 0 && age < 130) hints.age = age;
+    }
+    if (!hints.gender && intro[3]) {
+      const g = String(intro[3]).toLowerCase();
+      hints.gender =
+        g === "male" || g === "man" || g === "boy"
+          ? "Male"
+          : g === "female" || g === "woman" || g === "girl"
+            ? "Female"
+            : null;
+    }
   }
 
-  if (!hints.fullName && !hints.mrn && !hints.dob) return null;
+  if (!hints.fullName && !hints.mrn && !hints.dob && hints.age == null) {
+    return null;
+  }
   return hints;
+}
+
+/**
+ * Structured identity-mismatch card for the Tia chatbot UI.
+ * Selected patient/encounter come from trusted session context only.
+ * Document fields are unverified extracts — never treated as chart truth.
+ */
+function buildPatientIdentityMismatchCard({
+  identity = null,
+  encounter = null,
+} = {}) {
+  const active = identity?.active || {};
+  const hints = identity?.hints || {};
+  const selectedName =
+    `${active.lastName || ""}${
+      active.lastName && active.firstName ? ", " : ""
+    }${active.firstName || ""}`.trim() || null;
+
+  const selectedPatient = {
+    name: selectedName,
+    mrn: active.mrn || null,
+    dob: active.dob || null,
+    encounterDos:
+      encounter?.date_of_service || encounter?.dateOfService || null,
+    location: encounter?.location_name || encounter?.locationName || null,
+    verified: true,
+    badge: "TiaMD Selected Patient",
+  };
+
+  const documentPatient = {
+    unverified: true,
+    badge: "Unverified Document Information",
+  };
+  if (hints.fullName) documentPatient.name = String(hints.fullName).trim();
+  if (hints.mrn) documentPatient.mrn = String(hints.mrn).trim();
+  if (hints.dob) documentPatient.dob = String(hints.dob).trim();
+  if (hints.age != null && Number.isFinite(Number(hints.age))) {
+    documentPatient.age = Number(hints.age);
+  }
+  if (hints.gender) documentPatient.gender = String(hints.gender).trim();
+
+  const hasDocumentIdentity = Boolean(
+    documentPatient.name ||
+      documentPatient.mrn ||
+      documentPatient.dob ||
+      documentPatient.age != null,
+  );
+
+  const description = hasDocumentIdentity
+    ? "The supplied clinical document appears to identify a different patient than the currently selected encounter."
+    : "Unable to verify the patient identity from the supplied clinical text. Please review the document and selected encounter before continuing.";
+
+  return {
+    code: "PATIENT_IDENTITY_MISMATCH",
+    title: "Patient Identity Mismatch",
+    verificationRequired: true,
+    description,
+    selectedPatient,
+    documentPatient: hasDocumentIdentity ? documentPatient : null,
+    conflict: {
+      selectedLabel: selectedName || "Selected patient",
+      documentLabel:
+        documentPatient.name ||
+        (documentPatient.mrn ? `MRN ${documentPatient.mrn}` : null) ||
+        "Document patient",
+    },
+    safetyStatus: [
+      "Sticky Note was not created.",
+      "No clinical note was modified.",
+      "Selected patient was not changed.",
+      "Encounter context was not changed.",
+    ],
+    actionBlocked: true,
+    actions: [
+      { id: "change_selected_patient", label: "Change Selected Patient" },
+      { id: "review_clinical_text", label: "Review Clinical Text" },
+    ],
+    message:
+      identity?.message ||
+      "Patient identity mismatch detected. No chart write was performed.",
+  };
+}
+
+function encodeIdentityMismatchMarker(card) {
+  if (!card || typeof card !== "object") return "";
+  try {
+    return `<<CHATBOT_IDENTITY_MISMATCH:${JSON.stringify(card)}>>`;
+  } catch {
+    return "";
+  }
 }
 
 function namesLikelySame(activeFirst, activeLast, hintedFullName) {
@@ -992,6 +1130,10 @@ async function previewClinicalNoteDraftSave(pool, clinicalContext, args = {}) {
       hintedName: identity.hints?.fullName || null,
       hintedMrn: identity.hints?.mrn || null,
     });
+    const identityMismatchCard = buildPatientIdentityMismatchCard({
+      identity,
+      encounter,
+    });
     return {
       ok: true,
       noop: true,
@@ -999,6 +1141,7 @@ async function previewClinicalNoteDraftSave(pool, clinicalContext, args = {}) {
       previewText: identity.message,
       payload: null,
       identityMismatch: true,
+      identityMismatchCard,
     };
   }
 
@@ -1249,6 +1392,8 @@ module.exports = {
   collectClinicalFactsFromPromptAndHistory,
   looksLikeRawClinicalPaste,
   extractIdentityHintsFromClinicalText,
+  buildPatientIdentityMismatchCard,
+  encodeIdentityMismatchMarker,
   normalizePastedDobToYmd,
   buildPatientLookupQueryFromClinicalHints,
   evaluateClinicalIdentityMatch,

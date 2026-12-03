@@ -29,7 +29,15 @@ function detectSummarizeStickyIntent(prompt) {
     .trim();
   if (!lower) return null;
 
-  // Save/update draft is a different method — do not steal those prompts
+  // Sticky create / clinical draft are different methods — do not steal those
+  try {
+    const {
+      detectSaveStickyNoteIntent,
+    } = require("../../actions/stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return null;
+  } catch {
+    /* optional */
+  }
   const {
     detectSaveClinicalNoteDraftIntent,
   } = require("../../actions/clinicalNoteDraftAction");

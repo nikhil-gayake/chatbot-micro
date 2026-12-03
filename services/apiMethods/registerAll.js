@@ -8,6 +8,9 @@ const {
   ensureSaveClinicalNoteDraftMethod,
 } = require("./methods/saveClinicalNoteDraftMethod");
 const {
+  ensureSaveEncounterStickyNoteMethod,
+} = require("./methods/saveEncounterStickyNoteMethod");
+const {
   ensureCopyNoteSectionMethod,
 } = require("./methods/copyNoteSectionMethod");
 const {
@@ -58,6 +61,8 @@ const {
 
 function ensureApiMethodsRegistered() {
   ensureEncounterSeenMethod();
+  // Sticky create before main clinical draft so "IMC as Sticky" does not draft
+  ensureSaveEncounterStickyNoteMethod();
   // Register save-draft before summarize so generate+save wins over digest-only
   ensureSaveClinicalNoteDraftMethod();
   // Phase 2.6 — free-prompt Draft summarized-note modify (PUT /notes/:id)

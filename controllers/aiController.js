@@ -196,7 +196,22 @@ async function buildCreateNoteNeedPatientAssist({
   }
 }
 
+function isCreateStickyNoteRequest(prompt, classification = null) {
+  try {
+    const {
+      detectSaveStickyNoteIntent,
+    } = require("../services/actions/stickyNoteSaveAction");
+    return Boolean(
+      detectSaveStickyNoteIntent(prompt)?.matched ||
+        classification?.methodName === "save_encounter_sticky_note",
+    );
+  } catch {
+    return classification?.methodName === "save_encounter_sticky_note";
+  }
+}
+
 function isCreateClinicalNoteDraftRequest(prompt, classification = null) {
+  if (isCreateStickyNoteRequest(prompt, classification)) return false;
   try {
     const {
       detectSaveClinicalNoteDraftIntent,
@@ -540,11 +555,66 @@ async function resolveAndBindActivePatientDosSelection(args) {
  * True when the current short turn looks like an encounter pick (DOS / UUID /
  * patient+DOS) continuing a prior IMC/clinical note create request.
  */
+function isPendingStickyNoteEncounterPick(prompt, history = []) {
+  try {
+    const {
+      detectSaveStickyNoteIntent,
+    } = require("../services/actions/stickyNoteSaveAction");
+    const {
+      extractDates,
+      extractUuids,
+    } = require("../services/actions/encounterTargetResolver");
+    const {
+      extractPatientQueryDeterministic,
+      hasPatientSearchCriteria,
+    } = require("../utils/patientSearch");
+
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return false;
+
+    const text = String(prompt || "").trim();
+    if (!text || text.length > 220) return false;
+
+    const hasDos = extractDates(text).length > 0;
+    const hasUuid = extractUuids(text).length === 1;
+    const hasNamed =
+      hasPatientSearchCriteria(extractPatientQueryDeterministic(text));
+    const looksLikePick =
+      hasDos ||
+      hasUuid ||
+      (hasNamed && /\b(dos|encounter|patient)\b/i.test(text));
+    if (!looksLikePick) return false;
+
+    const list = Array.isArray(history) ? history.slice(-10) : [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const turn = list[i];
+      if (!turn) continue;
+      const content = String(turn.content || "");
+      if (turn.role === "user" && detectSaveStickyNoteIntent(content)?.matched) {
+        return true;
+      }
+      if (
+        turn.role === "assistant" &&
+        /PENDING Sticky Note|IMC Consult Note|Sticky Note|select an encounter before creating a Sticky|select(?:\/verify)? the intended patient and encounter/i.test(
+          content,
+        )
+      ) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function isPendingClinicalNoteDraftEncounterPick(prompt, history = []) {
   try {
     const {
       detectSaveClinicalNoteDraftIntent,
     } = require("../services/actions/clinicalNoteDraftAction");
+    const {
+      detectSaveStickyNoteIntent,
+    } = require("../services/actions/stickyNoteSaveAction");
     const {
       extractDates,
       extractUuids,
@@ -555,6 +625,9 @@ function isPendingClinicalNoteDraftEncounterPick(prompt, history = []) {
     } = require("../utils/patientSearch");
 
     if (detectSaveClinicalNoteDraftIntent(prompt)) return false;
+    // IMC / sticky create follow-ups are handled by sticky pending pick
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return false;
+    if (isPendingStickyNoteEncounterPick(prompt, history)) return false;
 
     const text = String(prompt || "").trim();
     if (!text || text.length > 220) return false;
@@ -582,9 +655,10 @@ function isPendingClinicalNoteDraftEncounterPick(prompt, history = []) {
       }
       if (
         turn.role === "assistant" &&
-        /create (?:a |the )?clinical note|create the note|IMC consult|unsigned DRAFT|encounter must be selected.*create the note|select(?:\/verify)? the intended patient and encounter/i.test(
+        /create (?:a |the )?clinical note|create the note|unsigned DRAFT|encounter must be selected.*create the note|select(?:\/verify)? the intended patient and encounter/i.test(
           content,
-        )
+        ) &&
+        !/PENDING Sticky Note|Sticky Note/i.test(content)
       ) {
         return true;
       }
@@ -901,10 +975,22 @@ async function dispatchToHandler({
     /* fall through to normal routing */
   }
 
-  // Clinical note generation must never fall into practice worklist / bulk
-  // review — even if Gemini mislabeled the turn because the paste mentioned
-  // "unassigned" / "encounter" / "patient".
-  if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
+  // Sticky Note create and clinical note draft must never fall into practice
+  // worklist / bulk review — even if Gemini mislabeled the turn.
+  if (isCreateStickyNoteRequest(prompt, classification)) {
+    if (!hasAuthorizedPatientScope(clinicalContext)) {
+      return (
+        "I recognized a request to create a Sticky Note. " +
+        "Please select the intended patient and encounter in Tia before I create it. " +
+        "I will not save a Sticky Note against an unverified chart."
+      );
+    }
+    if (classification) {
+      classification.intent = INTENTS.WORKFLOW_ACTION;
+      classification.methodName = "save_encounter_sticky_note";
+      classification.nextAction = "route_method";
+    }
+  } else if (isCreateClinicalNoteDraftRequest(prompt, classification)) {
     if (!hasAuthorizedPatientScope(clinicalContext)) {
       const assist = await buildCreateNoteNeedPatientAssist({
         pool,
@@ -1773,6 +1859,17 @@ const generateWithHistory = async (req, res) => {
           return false;
         }
       })(),
+      createStickyIntent: (() => {
+        try {
+          return Boolean(
+            require("../services/actions/stickyNoteSaveAction").detectSaveStickyNoteIntent(
+              prompt,
+            )?.matched,
+          );
+        } catch {
+          return false;
+        }
+      })(),
     });
 
     // Intent classification happens BEFORE patient-context validation.
@@ -1827,10 +1924,37 @@ const generateWithHistory = async (req, res) => {
           useGemini: process.env.INTENT_USE_GEMINI !== "0",
         });
 
-    // Defense: create/generate clinical note draft must stay on the draft
-    // workflow even if Gemini/rules mislabeled it as PATIENT_LOOKUP /
-    // ENCOUNTER_LIST because of pasted "Patient Name:" / visit-history text.
-    // Also remount short patient+DOS / DOS follow-ups after a create ask.
+    // Defense: Sticky Note / IMC Consult create must stay on sticky workflow
+    // even if Gemini/rules mislabeled the turn. Sticky wins over draft.
+    try {
+      const {
+        detectSaveStickyNoteIntent,
+        METHOD_NAME: SAVE_STICKY_METHOD,
+        NOTE_TYPE_IMC,
+      } = require("../services/actions/stickyNoteSaveAction");
+      if (
+        detectSaveStickyNoteIntent(prompt)?.matched ||
+        isPendingStickyNoteEncounterPick(prompt, historyForClassify)
+      ) {
+        classification = createIntentResult({
+          intent: INTENTS.WORKFLOW_ACTION,
+          source: "rules",
+          reason: detectSaveStickyNoteIntent(prompt)?.matched
+            ? "create/save sticky note (IMC Consult via Sticky API)"
+            : "pending sticky/IMC encounter pick",
+          methodName: SAVE_STICKY_METHOD,
+          methodPayload: {
+            ...(classification.methodPayload || {}),
+            noteType: NOTE_TYPE_IMC,
+          },
+          nextAction: "route_method",
+          confidence: Math.max(Number(classification.confidence) || 0, 0.94),
+        });
+      }
+    } catch {
+      // keep original classification
+    }
+
     try {
       const {
         detectSaveClinicalNoteDraftIntent,
@@ -1838,8 +1962,9 @@ const generateWithHistory = async (req, res) => {
         METHOD_NAME: SAVE_NOTE_DRAFT_METHOD,
       } = require("../services/actions/clinicalNoteDraftAction");
       if (
-        detectSaveClinicalNoteDraftIntent(prompt) ||
-        isPendingClinicalNoteDraftEncounterPick(prompt, historyForClassify)
+        classification?.methodName !== "save_encounter_sticky_note" &&
+        (detectSaveClinicalNoteDraftIntent(prompt) ||
+          isPendingClinicalNoteDraftEncounterPick(prompt, historyForClassify))
       ) {
         const noteTypeSource = detectSaveClinicalNoteDraftIntent(prompt)
           ? prompt
@@ -2607,14 +2732,26 @@ const generateWithHistory = async (req, res) => {
             const {
               detectSaveClinicalNoteDraftIntent,
             } = require("../services/actions/clinicalNoteDraftAction");
+            const {
+              detectSaveStickyNoteIntent,
+            } = require("../services/actions/stickyNoteSaveAction");
             const pendingPick = isPendingClinicalNoteDraftEncounterPick(
               prompt,
               historyForClassify.length
                 ? historyForClassify
                 : session?.history || [],
             );
+            const stickyPending = isPendingStickyNoteEncounterPick(
+              prompt,
+              historyForClassify.length
+                ? historyForClassify
+                : session?.history || [],
+            );
             skipNamedBindForNoteDraft = Boolean(
-              detectSaveClinicalNoteDraftIntent(prompt) && !pendingPick,
+              ((detectSaveClinicalNoteDraftIntent(prompt) ||
+                detectSaveStickyNoteIntent(prompt)?.matched) &&
+                !pendingPick &&
+                !stickyPending),
             );
           } catch {
             skipNamedBindForNoteDraft = false;
@@ -2623,7 +2760,8 @@ const generateWithHistory = async (req, res) => {
           if (
             (allowsNamedPatientClinicalBind(classification.intent) ||
               classification?.methodName ===
-                "save_encounter_clinical_note_draft") &&
+                "save_encounter_clinical_note_draft" ||
+              classification?.methodName === "save_encounter_sticky_note") &&
             !skipNamedBindForNoteDraft
           ) {
             namedBindAttempted = true;
@@ -3633,12 +3771,22 @@ const generateWithHistory = async (req, res) => {
       const {
         detectSaveClinicalNoteDraftIntent,
       } = require("../services/actions/clinicalNoteDraftAction");
+      const {
+        detectSaveStickyNoteIntent,
+      } = require("../services/actions/stickyNoteSaveAction");
       const pendingPick = isPendingClinicalNoteDraftEncounterPick(
         prompt,
         historyForClassify,
       );
+      const stickyPending = isPendingStickyNoteEncounterPick(
+        prompt,
+        historyForClassify,
+      );
       skipNamedBindForNoteDraftAsk = Boolean(
-        detectSaveClinicalNoteDraftIntent(prompt) && !pendingPick,
+        (detectSaveClinicalNoteDraftIntent(prompt) ||
+          detectSaveStickyNoteIntent(prompt)?.matched) &&
+          !pendingPick &&
+          !stickyPending,
       );
     } catch {
       skipNamedBindForNoteDraftAsk = false;

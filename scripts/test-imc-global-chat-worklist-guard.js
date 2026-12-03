@@ -31,8 +31,12 @@ const {
   buildPatientLookupQueryFromClinicalHints,
   normalizePastedDobToYmd,
   evaluateClinicalIdentityMatch,
-  METHOD_NAME,
+  METHOD_NAME: DRAFT_METHOD,
 } = require("../services/actions/clinicalNoteDraftAction");
+const {
+  detectSaveStickyNoteIntent,
+  METHOD_NAME: STICKY_METHOD,
+} = require("../services/actions/stickyNoteSaveAction");
 const {
   detectPracticeWorklistIntent,
 } = require("../services/practiceWorklistService");
@@ -58,21 +62,24 @@ const rawClinical = [
   "Recommendations: Continue current regimen per source only.",
 ].join("\n");
 
-function assertDraft(label, prompt) {
+function assertStickyImc(label, prompt) {
+  const sticky = detectSaveStickyNoteIntent(prompt);
   const draft = detectSaveClinicalNoteDraftIntent(prompt);
   const det = classifyIntentDeterministic(prompt);
   const wl = detectPracticeWorklistIntent(prompt);
   const bulk = detectBulkAssignReviewIntent(prompt);
   const ok =
-    Boolean(draft) &&
+    Boolean(sticky?.matched) &&
+    !draft &&
     det.intent === INTENTS.WORKFLOW_ACTION &&
-    det.methodName === METHOD_NAME &&
+    det.methodName === STICKY_METHOD &&
     wl == null &&
     bulk == null;
   pass(
     label,
     ok,
     JSON.stringify({
+      sticky: Boolean(sticky?.matched),
       draft: Boolean(draft),
       intent: det.intent,
       method: det.methodName,
@@ -85,23 +92,23 @@ function assertDraft(label, prompt) {
 
 async function main() {
   // 1) Global Chat + raw clinical document + Generate IMC Consult Note
-  assertDraft(
-    "1 Global Chat paste + Generate IMC → draft (not worklist)",
+  assertStickyImc(
+    "1 Global Chat paste + Generate IMC → sticky (not worklist/draft)",
     `${rawClinical}\n\nGenerate a IMC consult note`,
   );
 
   // 2) Typo Genreate
-  assertDraft(
-    "2 Genreate typo → draft (not NOTE/worklist)",
+  assertStickyImc(
+    "2 Genreate typo → sticky (not NOTE/worklist/draft)",
     "Genreate a IMC consult note",
   );
-  assertDraft(
+  assertStickyImc(
     "2b Genreate with prior-style paste in same message",
     `${rawClinical}\n\nGenreate a IMC consult note`,
   );
 
   // 3) Raw text + command same message
-  assertDraft(
+  assertStickyImc(
     "3 raw text + command same message",
     `${rawClinical}\n\nCreate a IMC Consult Note`,
   );
@@ -116,7 +123,8 @@ async function main() {
     looksLikeRawClinicalPaste(rawClinical) &&
       priorFacts.length >= 80 &&
       /Jean Johnson/i.test(priorFacts) &&
-      Boolean(detectSaveClinicalNoteDraftIntent("Generate a IMC consult note")),
+      Boolean(detectSaveStickyNoteIntent("Generate a IMC consult note")?.matched) &&
+      detectSaveClinicalNoteDraftIntent("Generate a IMC consult note") == null,
     `factsLen=${priorFacts.length}`,
   );
 
@@ -133,11 +141,11 @@ async function main() {
     JSON.stringify({ hints, query }),
   );
 
-  // 6) Patient-level without encounter still classified as draft workflow
+  // 6) Patient-level without encounter still classified as sticky workflow
   pass(
-    "6 patient-level create still draft method (encounter asked later by prepare)",
+    "6 patient-level create still sticky method (encounter asked later by prepare)",
     classifyIntentDeterministic("Generate an IMC consultation note").methodName ===
-      METHOD_NAME,
+      STICKY_METHOD,
   );
 
   // 7) Encounter-level selection with matching patient — identity ok
@@ -176,7 +184,7 @@ async function main() {
     "",
     "Prepare an IMC consult note",
   ].join("\n");
-  assertDraft("9 no identifiers still routes to draft", noIdPaste);
+  assertStickyImc("9 no identifiers still routes to sticky", noIdPaste);
   pass(
     "9b no identifiers → null hints",
     extractIdentityHintsFromClinicalText(
@@ -240,8 +248,8 @@ async function main() {
     detectSaveClinicalNoteDraftIntent("Summarize the existing clinical note") ==
       null,
   );
-  assertDraft(
-    "12b summarize document INTO IMC consult note IS create-draft",
+  assertStickyImc(
+    "12b summarize document INTO IMC consult note IS sticky create",
     `${rawClinical}\n\nSummarize this clinical document into an IMC Consult Note`,
   );
 
@@ -254,12 +262,12 @@ async function main() {
     "I want recommendations for this patient encounter today.",
     "Generate a IMC consult note",
   ].join("\n");
-  assertDraft(
+  assertStickyImc(
     "13 hostile paste chrome + Generate never worklist/bulk",
     hostile,
   );
   pass(
-    "13b detectPracticeWorklistIntent null when draft command present",
+    "13b detectPracticeWorklistIntent null when sticky/IMC command present",
     detectPracticeWorklistIntent(hostile) == null,
   );
 
@@ -277,8 +285,9 @@ async function main() {
   for (const phrase of phrases) {
     const p = `${rawClinical}\n\n${phrase}`;
     if (
-      !detectSaveClinicalNoteDraftIntent(p) ||
-      classifyIntentDeterministic(p).methodName !== METHOD_NAME ||
+      !detectSaveStickyNoteIntent(p)?.matched ||
+      detectSaveClinicalNoteDraftIntent(p) ||
+      classifyIntentDeterministic(p).methodName !== STICKY_METHOD ||
       detectPracticeWorklistIntent(p) != null
     ) {
       phraseOk = false;
@@ -287,7 +296,7 @@ async function main() {
     }
   }
   if (phraseOk) {
-    pass("14 all PRD IMC create phrase variants → draft, not worklist", true);
+    pass("14 all PRD IMC create phrase variants → sticky, not worklist/draft", true);
   }
 
   // Report root-cause before/after snapshot
@@ -296,19 +305,17 @@ async function main() {
     JSON.stringify(
       {
         before: {
-          "Generate a IMC consult note": "WORKFLOW_ACTION / save_encounter_clinical_note_draft (ok)",
-          "Genreate a IMC consult note": "NOTE (typo miss) → could fall to Gemini/worklist",
-          "paste+unassigned+Generate":
-            "deterministic BULK_ACTION bulk_review_assignable_encounters (bulk before draft)",
-          worklistFilter: "assignment=unassigned → Found N matching encounters (unassigned)",
+          "Generate a IMC consult note":
+            "WORKFLOW_ACTION / save_encounter_clinical_note_draft (blocked on signed notes)",
         },
         after: {
           "Generate / Genreate / Summarize into IMC":
-            "WORKFLOW_ACTION / save_encounter_clinical_note_draft",
-          handler: "ActionGateway preview → confirm → save_encounter_clinical_note_draft",
-          worklist: "detectPracticeWorklistIntent returns null when draft intent matches",
+            "WORKFLOW_ACTION / save_encounter_sticky_note",
+          handler: "ActionGateway preview → confirm → POST /notes/sticky-note",
+          draft: `${DRAFT_METHOD} remains for progress/SOAP/clinical note drafts`,
+          worklist: "detectPracticeWorklistIntent returns null when sticky IMC intent matches",
           globalChatNoPatient:
-            "identity assist + options; never auto-bind; never dump worklist",
+            "ask to select patient/encounter; never auto-bind; never dump worklist",
         },
       },
       null,

@@ -229,6 +229,22 @@ async function handleRegisteredMethodRequest({
 
   const preview = previewed.preview;
   if (preview?.noop) {
+    // Structured identity-mismatch card for the Tia UI (no chart write).
+    if (preview.identityMismatch && preview.identityMismatchCard) {
+      try {
+        const {
+          encodeIdentityMismatchMarker,
+        } = require("../services/actions/clinicalNoteDraftAction");
+        const marker = encodeIdentityMismatchMarker(
+          preview.identityMismatchCard,
+        );
+        if (marker) {
+          return `${marker}\n${preview.previewText || preview.identityMismatchCard.message || ""}`.trim();
+        }
+      } catch {
+        // fall through to plain text
+      }
+    }
     return preview.previewText;
   }
 

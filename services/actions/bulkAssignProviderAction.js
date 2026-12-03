@@ -229,6 +229,14 @@ function detectBulkAssignReviewIntent(prompt) {
   // "unassigned" / "show list" chrome — never steal note-generation turns.
   try {
     const {
+      detectSaveStickyNoteIntent,
+    } = require("./stickyNoteSaveAction");
+    if (detectSaveStickyNoteIntent(prompt)?.matched) return null;
+  } catch {
+    // continue if sticky detector unavailable
+  }
+  try {
+    const {
       detectSaveClinicalNoteDraftIntent,
     } = require("./clinicalNoteDraftAction");
     if (detectSaveClinicalNoteDraftIntent(prompt)) return null;
