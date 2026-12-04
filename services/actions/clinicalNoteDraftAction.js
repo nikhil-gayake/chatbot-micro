@@ -561,17 +561,43 @@ function collectClinicalFactsFromPromptAndHistory(prompt, history = []) {
   return facts || "";
 }
 
+/**
+ * StickyNoteModal / notes API expect MM-DD-YYYY (dashes).
+ * node-pg often returns DATE as a JS Date — String(date) is NOT ISO and
+ * must not be sent to sticky-note (breaks main-note DOS match + summary job).
+ */
 function formatDosForNotesApi(dos) {
+  const pad = (n) => String(n).padStart(2, "0");
+  const fromDate = (d) => {
+    if (!(d instanceof Date) || Number.isNaN(d.getTime())) return null;
+    // Use UTC date parts for DATE-only values (pg midnight UTC).
+    return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}-${d.getUTCFullYear()}`;
+  };
+
+  if (dos instanceof Date) {
+    const formatted = fromDate(dos);
+    if (formatted) return formatted;
+  }
+
   if (!dos) {
     const d = new Date();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    return `${mm}-${dd}-${d.getFullYear()}`;
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${d.getFullYear()}`;
   }
+
   const s = String(dos).trim();
   const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (iso) return `${iso[2]}-${iso[3]}-${iso[1]}`;
-  // Already MM-DD-YYYY or similar
+
+  const mdy = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);
+  if (mdy) {
+    return `${pad(Number(mdy[1]))}-${pad(Number(mdy[2]))}-${mdy[3]}`;
+  }
+
+  const parsed = new Date(s);
+  const fromParsed = fromDate(parsed);
+  if (fromParsed) return fromParsed;
+
+  // Last resort: slash → dash (already MM-DD-YYYY-like)
   return s.replace(/\//g, "-");
 }
 

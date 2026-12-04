@@ -33,6 +33,8 @@ function mapStickyRow(row) {
     noteId: row.note_id == null ? null : String(row.note_id),
     encounterId: String(row.encounter_id),
     stickyText,
+    note_type: row.note_type || null,
+    noteType: row.note_type || null,
     specialty: row.specialty || null,
     dos: row.dos || row.encounter_dos || null,
     status: row.status || null,

@@ -1,9 +1,11 @@
 // =====================================================
 // Save Pending Sticky Note (Phase 1)
 // =====================================================
-// Generate IMC Consult content → ActionGateway preview → confirm →
-// POST /api/notes/sticky-note with action=pend.
-// Does NOT finalize / addendum / sign. Matches StickyNoteModal Pend path.
+// Pass clinician-supplied text → ActionGateway preview → confirm →
+// POST /api/notes/sticky-note with action=pend (same as StickyNoteModal).
+// Sticky API appends text to MAIN raw_transcript and enqueues summary →
+// summarized_text. Chat must NOT LLM-rewrite text into raw_transcript.
+// Does NOT finalize / addendum / sign.
 
 const { AuthorizationError } = require("../authorizationService");
 const {
@@ -32,8 +34,102 @@ const METHOD_NAME = "save_encounter_sticky_note";
 const NOTE_TYPE_IMC = "imc_consult_note";
 const NOTE_TYPE_IMC_LABEL = "IMC Consult Note";
 
+/** Same catalog as StickyNoteModal NOTE_TYPES (value/label). */
+const STICKY_NOTE_TYPES = [
+  { value: "attestation", label: "Attestation" },
+  { value: "consultation_note", label: "Consultation Note" },
+  { value: "discharge_summary", label: "Discharge Summary" },
+  { value: "history_physical", label: "History & Physical" },
+  { value: "hand_off", label: "Hand Off Note" },
+  { value: "op_followup_note", label: "OP Follow Up Note" },
+  { value: "progress_note", label: "Progress Note" },
+  { value: "procedures", label: "Procedures Note" },
+  { value: "soap", label: "SOAP Note" },
+  { value: "imc_stroke_consultation_note", label: "IMC Stroke Consult Note" },
+  { value: "YCM_note", label: "YSM Consult Note" },
+  { value: "imc_consult_note", label: "IMC Consult Note" },
+  { value: "imc_progress_note", label: "IMC Progress Note" },
+  {
+    value: "imc_encephalopathy_consult_note",
+    label: "IMC Encephalopathy Consult Note",
+  },
+  {
+    value: "imc_fall_evaluation_consult_note",
+    label: "IMC Fall Evaluation Consult Note",
+  },
+  { value: "imc_headache_consult_note", label: "IMC Headache Consult Note" },
+  {
+    value: "imc_neuromuscular_disease_consult_note",
+    label: "IMC Neuromuscular Disorders Consult Note",
+  },
+  { value: "imc_seizure_consult_note", label: "IMC Seizure Consult Note" },
+  {
+    value: "imc_spinalcord_diseases_consult_note",
+    label: "IMC Spinal Disorders Consult Note",
+  },
+];
+
 const CREATE_STICKY_VERB_RE =
   /\b(create|generate|genreate|genereate|generat|add|save|prepare|convert|store|write|draft|organize|organise)\b/i;
+
+function stickyNoteTypeLabel(value) {
+  const hit = STICKY_NOTE_TYPES.find((t) => t.value === value);
+  return hit?.label || value || "Sticky Note";
+}
+
+function stickyNoteTypeAskMessage() {
+  const options = STICKY_NOTE_TYPES.map((t) => t.label).join("; ");
+  return (
+    "Which Sticky Note type should I use? Reply with one of: " +
+    `${options}. ` +
+    "(Same list as the Sticky Note modal.)"
+  );
+}
+
+/**
+ * Resolve note_type from args or prompt. Never invent unknown values.
+ * Returns null when the clinician must choose (like StickyNoteModal).
+ */
+function resolveStickyNoteType({ args = {}, prompt = "", hit = null } = {}) {
+  const raw = String(args.noteType || args.note_type || "")
+    .trim()
+    .replace(/\s+/g, " ");
+  if (raw && raw.toLowerCase() !== "unspecified") {
+    const byValue = STICKY_NOTE_TYPES.find(
+      (t) => t.value.toLowerCase() === raw.toLowerCase(),
+    );
+    if (byValue) return byValue.value;
+    const byLabel = STICKY_NOTE_TYPES.find(
+      (t) => t.label.toLowerCase() === raw.toLowerCase(),
+    );
+    if (byLabel) return byLabel.value;
+    // Allow passthrough of a known-looking slug already used in chart
+    if (/^[a-z0-9_]+$/i.test(raw)) return raw;
+  }
+
+  const lower = String(prompt || "").toLowerCase();
+  // Prefer longer / more specific labels first
+  const bySpecificity = [...STICKY_NOTE_TYPES].sort(
+    (a, b) => b.label.length - a.label.length,
+  );
+  for (const t of bySpecificity) {
+    const labelRe = new RegExp(
+      `\\b${t.label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+")}\\b`,
+      "i",
+    );
+    const valueRe = new RegExp(
+      `\\b${t.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`,
+      "i",
+    );
+    if (labelRe.test(lower) || valueRe.test(lower)) return t.value;
+  }
+
+  if (hit?.wantsImc || detectImcConsultGenerateIntent(prompt)) {
+    return NOTE_TYPE_IMC;
+  }
+
+  return null;
+}
 
 /**
  * IMC Consult / consultation-note generation → Pending Sticky workflow.
@@ -235,7 +331,7 @@ function actorDisplayName(clinicalContext, user = null) {
 
 /**
  * Phase 1 eligibility: mirror StickyNoteModal — refuse when main or sticky is Final.
- * Existing Draft sticky → ask (no silent overwrite / no Phase 1 update).
+ * Existing Draft sticky → Pend/Save via PUT (same as StickyNoteModal handleSave).
  */
 async function assessStickyPendEligibility(pool, clinicalContext, encounterId) {
   const sticky = await getStickyNoteForEncounter(
@@ -320,23 +416,6 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
     };
   }
 
-  if (eligibility.existingStickyDraft) {
-    return {
-      ok: true,
-      noop: true,
-      encounterId: String(encounter.id),
-      previewText: [
-        "A Pending Sticky Note already exists for this encounter.",
-        `Existing Sticky Note ID: ${eligibility.sticky.noteId}`,
-        "Phase 1 of chat Sticky Notes does not overwrite or update existing sticky notes.",
-        "Open the Sticky Note modal to edit it, or clear/finalize it there first.",
-        "No chart write was performed.",
-      ].join("\n"),
-      payload: null,
-      existingSticky: true,
-    };
-  }
-
   const clinicalFacts =
     String(args.clinicalFacts || "").trim() ||
     collectClinicalFactsFromPromptAndHistory(
@@ -347,10 +426,34 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
   if (!clinicalFacts || clinicalFacts.length < 40) {
     throw new AuthorizationError(
       400,
-      "Paste the clinical information to include in the Sticky Note, " +
-        "then ask me to create an IMC Consult Sticky Note.",
+      "Paste the clinical text to add via Sticky Note " +
+        "(it will be appended to the encounter raw / original note), " +
+        "then confirm the Sticky Note Pend/Save.",
     );
   }
+
+  const existingStickyId =
+    eligibility.existingStickyDraft && eligibility.sticky?.noteId
+      ? String(eligibility.sticky.noteId)
+      : null;
+  const isUpdate = Boolean(existingStickyId);
+
+  const noteType = resolveStickyNoteType({
+    args: {
+      ...args,
+      noteType:
+        args.noteType ||
+        args.note_type ||
+        eligibility.sticky?.note_type ||
+        eligibility.sticky?.noteType ||
+        null,
+    },
+    prompt: args.hintPrompt || clinicalFacts,
+  });
+  if (!noteType) {
+    throw new AuthorizationError(400, stickyNoteTypeAskMessage());
+  }
+  const noteTypeLabel = stickyNoteTypeLabel(noteType);
 
   const identity = await assertClinicalContentMatchesActivePatient(
     pool,
@@ -379,9 +482,24 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
     };
   }
 
-  let stickyText = String(args.stickyText || "").trim();
+  // StickyNoteModal Pend/Save: clinician text → raw_transcript as-is.
+  // Create: POST body text. Update: full sticky body (prior + new), like the modal textarea.
+  // Backend sticky API appends into MAIN raw_transcript and enqueues summarized_text.
+  const priorSticky = String(eligibility.sticky?.stickyText || "").trim();
+  let stickyText = String(
+    args.raw_transcript || args.stickyText || "",
+  ).trim();
   if (!stickyText) {
-    stickyText = await generateStickyImcConsultText({ clinicalFacts });
+    stickyText =
+      isUpdate && priorSticky
+        ? `${priorSticky}\n\n${clinicalFacts}`
+        : clinicalFacts;
+  }
+  if (!stickyText) {
+    throw new AuthorizationError(
+      400,
+      "Sticky Note content is required (paste the clinical text to add).",
+    );
   }
 
   let demographics = null;
@@ -415,37 +533,51 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
     stickyText.length > 1600 ? `${stickyText.slice(0, 1600)}\n…` : stickyText;
 
   const signedEncounter = encounter.is_signed_notes === true;
+  const actionLabel = isUpdate
+    ? "Pend/Save existing Sticky Note (action=pend)"
+    : "Create Pending Sticky Note (action=pend)";
+  const apiLine = isUpdate
+    ? `Side effects of PUT /api/notes/sticky-note/${existingStickyId} (Pend/Save) — same as StickyNoteModal:`
+    : "Side effects of POST /api/notes/sticky-note (Pend/Save) — same as StickyNoteModal:";
   const previewText = [
-    `I can CREATE a PENDING Sticky Note (${NOTE_TYPE_IMC_LABEL}) for this encounter.`,
-    "IMC Consult Notes are saved through the existing Sticky Note API (not the main clinical note draft API).",
+    isUpdate
+      ? `I can PEND/SAVE the existing Sticky Note (${noteTypeLabel}) for this encounter.`
+      : `I can CREATE a PENDING Sticky Note (${noteTypeLabel}) for this encounter.`,
+    "This uses the same Sticky Note API as the Sticky Note modal (not the clinical draft API).",
+    isUpdate ? `Existing Sticky Note ID: ${existingStickyId}` : null,
     "",
     `Patient: ${patientName}`,
     `MRN: ${mrn}`,
     `Encounter ID: ${encounter.id}`,
     `Date of Service: ${encounter.date_of_service || dos || "—"}`,
     `Location: ${locationName || "—"}`,
-    `Note type: ${NOTE_TYPE_IMC_LABEL} (${NOTE_TYPE_IMC})`,
+    `Note type: ${noteTypeLabel} (${noteType})`,
     `Author: ${author}`,
-    `Action: Create Pending Sticky Note (action=pend)`,
+    `Action: ${actionLabel}`,
     signedEncounter
       ? "Encounter notes_signed=true: Pending Sticky is still allowed when the note is not Final (matches StickyNoteModal)."
       : null,
     "",
-    "Side effects of the existing POST /api/notes/sticky-note (Pend) API:",
-    "• Creates clinical_notes row with source='sticky_note' (status Draft).",
-    "• Stores clean body in transcription_sessions.sticky_note_text.",
-    "• Merges stamped sticky content into the MAIN clinical note raw_transcript",
+    apiLine,
+    isUpdate
+      ? "• Updates the existing sticky clinical_notes row (status Draft)."
+      : "• Creates clinical_notes row with source='sticky_note' (status Draft).",
+    "• Stores your text in transcription_sessions.sticky_note_text.",
+    "• Appends new sticky content into the MAIN clinical note raw_transcript",
     "  for this encounter/DOS (creates a Draft main note if none exists).",
+    "• Enqueues the summary job so summarized_text is generated from raw",
+    "  (Summarized column) — same as StickyNoteModal Pend/Save.",
     "• Does NOT set encounters.is_signed_notes.",
     "• Does NOT finalize the sticky or main note (Finalize/Addendum disabled in chat Phase 1).",
-    "• May enqueue a summary job against the main note and broadcast Rounding List (same as StickyNoteModal Pend).",
     "",
-    "Generated Sticky Note content:",
+    "Text that will be Pend/Saved to sticky + raw / original:",
     "-----",
     previewSnippet,
     "-----",
     "",
-    'Reply "confirm" to create this Pending Sticky Note, or "cancel" to abort.',
+    isUpdate
+      ? 'Reply "confirm" to Pend/Save this Sticky Note, or "cancel" to abort.'
+      : 'Reply "confirm" to create this Pending Sticky Note, or "cancel" to abort.',
     "No chart write has been performed yet.",
   ]
     .filter((line) => line != null)
@@ -456,8 +588,9 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
     encounterId: String(encounter.id),
     // Backend API body keys (allow-listed by method.backend.body)
     encounter_id: String(encounter.id),
-    note_type: NOTE_TYPE_IMC,
-    specialty: args.specialty || "General Medicine",
+    note_type: noteType,
+    noteType,
+    specialty: args.specialty || eligibility.sticky?.specialty || "General Medicine",
     dos,
     raw_transcript: stickyText,
     action: "pend",
@@ -471,6 +604,14 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
     patient_mrn: mrn === "—" ? "" : String(mrn),
     patient_fin: "",
     patient_dob: dob ? String(dob) : "",
+    // Update path (StickyNoteModal existingNoteId → PUT)
+    ...(isUpdate
+      ? {
+          id: existingStickyId,
+          stickyNoteId: existingStickyId,
+          operation: "update",
+        }
+      : { operation: "create" }),
     // Internal (stripped by backend body allow-list)
     stickyText,
     clinicalFacts,
@@ -480,6 +621,9 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
   logInfo("stickyNoteSave.preview", {
     encounterId: String(encounter.id),
     patientId: String(clinicalContext.patientId),
+    noteType,
+    operation: isUpdate ? "update" : "create",
+    stickyNoteId: existingStickyId,
     stickyChars: stickyText.length,
   });
 
@@ -489,6 +633,7 @@ async function previewStickyNoteSave(pool, clinicalContext, args = {}) {
     encounterId: String(encounter.id),
     previewText,
     payload,
+    existingSticky: isUpdate,
   };
 }
 
@@ -500,23 +645,48 @@ function applyStickyPendBackendArgs(args, clinicalContext) {
     throw new AuthorizationError(400, "Encounter ID is required");
   }
   const stickyText = String(
-    args.raw_transcript || args.stickyText || "",
+    args.raw_transcript || args.clinicalFacts || args.stickyText || "",
   ).trim();
   if (!stickyText) {
     throw new AuthorizationError(400, "Sticky Note content is required");
   }
 
-  // Force Phase 1 pend only — never trust LLM finalize/addendum
+  const noteType = resolveStickyNoteType({
+    args,
+    prompt: args.hintPrompt || stickyText,
+  });
+  if (!noteType) {
+    throw new AuthorizationError(400, stickyNoteTypeAskMessage());
+  }
+
+  // Force Phase 1 pend only — never trust LLM finalize/addendum.
+  // StickyNoteModal Pend/Save: action=pend, is_autosave=false (strict boolean —
+  // string "false" is truthy in JS and would SKIP the summary queue).
   args.action = "pend";
   args.is_autosave = false;
   args.encounter_id = String(args.encounterId || args.encounter_id);
   args.encounterId = args.encounter_id;
-  args.note_type = args.note_type || NOTE_TYPE_IMC;
+  args.note_type = noteType;
+  args.noteType = noteType;
   args.specialty = args.specialty || "General Medicine";
   args.dos = formatDosForNotesApi(args.dos);
   args.raw_transcript = stickyText;
   args.created_by = clinicalContext.actorId || args.created_by || null;
   if (!args.author) args.author = actorDisplayName(clinicalContext);
+  // Ensure JSON body always carries a real boolean (not "false")
+  if (args.is_autosave !== false) args.is_autosave = false;
+
+  // StickyNoteModal update path uses PUT /notes/sticky-note/:id
+  const stickyNoteId = String(args.id || args.stickyNoteId || "").trim();
+  if (stickyNoteId) {
+    args.id = stickyNoteId;
+    args.stickyNoteId = stickyNoteId;
+    args.operation = "update";
+  } else {
+    args.operation = "create";
+    delete args.id;
+    delete args.stickyNoteId;
+  }
 
   delete args.stickyText;
   delete args.clinicalFacts;
@@ -532,9 +702,12 @@ module.exports = {
   METHOD_NAME,
   NOTE_TYPE_IMC,
   NOTE_TYPE_IMC_LABEL,
+  STICKY_NOTE_TYPES,
   detectSaveStickyNoteIntent,
   detectImcConsultGenerateIntent,
   generateStickyImcConsultText,
+  resolveStickyNoteType,
+  stickyNoteTypeAskMessage,
   assessStickyPendEligibility,
   previewStickyNoteSave,
   applyStickyPendBackendArgs,

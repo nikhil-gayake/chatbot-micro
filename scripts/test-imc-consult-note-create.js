@@ -291,7 +291,9 @@ async function main() {
       previewOk.payload?.note_type === NOTE_TYPE_IMC &&
       String(previewOk.payload?.encounterId) === encounterId &&
       /confirm/i.test(previewOk.previewText) &&
-      /Chief Complaint/i.test(previewOk.payload?.raw_transcript || ""),
+      /headache/i.test(previewOk.payload?.raw_transcript || "") &&
+      /migraine/i.test(previewOk.payload?.raw_transcript || "") &&
+      !/Not provided\./i.test(previewOk.payload?.raw_transcript || ""),
     previewOk.previewText?.slice(0, 140),
   );
 
@@ -406,23 +408,25 @@ async function main() {
       !/confirm/i.test(previewMismatch.previewText || ""),
   );
 
-  // 10) Missing sections → generation prompt still produces Not provided structure
+  // 10) Sparse clinical text → sticky API gets the user text as-is (no LLM rewrite)
   const sparse = [
     "Create an IMC Consult Note",
     "Patient Name: Robinson, Jennifer",
     "Chief complaint: headache only. No exam documented.",
   ].join("\n");
+  const sparseFacts = extractClinicalFactsFromPrompt(sparse);
   const sparsePreview = await previewStickyNoteSave(memoryPool(), ctx(), {
     encounterId,
-    clinicalFacts: extractClinicalFactsFromPrompt(sparse),
+    clinicalFacts: sparseFacts,
     hintPrompt: sparse,
   });
   pass(
-    "10 missing HPI/ROS/exam still yields structured IMC sticky preview",
+    "10 sparse clinical text passes through to sticky raw_transcript",
     sparsePreview.ok &&
       !sparsePreview.noop &&
-      /Not provided/i.test(sparsePreview.payload?.raw_transcript || "") &&
-      /Chief Complaint/i.test(sparsePreview.payload?.raw_transcript || ""),
+      sparsePreview.payload?.raw_transcript === sparseFacts &&
+      /headache only/i.test(sparsePreview.payload?.raw_transcript || "") &&
+      !/Not provided\./i.test(sparsePreview.payload?.raw_transcript || ""),
   );
 
   // 11) Generated sticky preview asks confirm

@@ -503,10 +503,11 @@ async function main() {
       preview.payload?.is_autosave === false &&
       preview.payload?.note_type === NOTE_TYPE_IMC &&
       /Pending Sticky Note/i.test(preview.previewText) &&
-      /Merges stamped sticky content into the MAIN clinical note/i.test(
-        preview.previewText,
-      ) &&
-      /Chief Complaint/i.test(preview.payload.raw_transcript),
+      /MAIN clinical note raw_transcript/i.test(preview.previewText) &&
+      /summarized_text/i.test(preview.previewText) &&
+      /cough for 3 days/i.test(preview.payload.raw_transcript) &&
+      preview.payload.raw_transcript === CLINICAL_FACTS &&
+      !/Not provided\./i.test(preview.payload.raw_transcript),
     preview.previewText?.slice(0, 120),
   );
 
@@ -621,10 +622,24 @@ async function main() {
   const existingDraft = await previewStickyNoteSave(pool, ctx, {
     encounterId,
     clinicalFacts: CLINICAL_FACTS,
+    hintPrompt: stickyPrompt,
   });
   pass(
-    "16 existing sticky draft blocked",
-    existingDraft.noop === true && existingDraft.existingSticky === true,
+    "16 existing sticky draft → Pend/Save update (PUT)",
+    existingDraft.ok &&
+      !existingDraft.noop &&
+      existingDraft.existingSticky === true &&
+      existingDraft.payload?.operation === "update" &&
+      existingDraft.payload?.id === "sticky-existing" &&
+      existingDraft.payload?.action === "pend" &&
+      existingDraft.payload?.is_autosave === false &&
+      /Prior sticky body/i.test(existingDraft.payload?.raw_transcript || "") &&
+      /cough for 3 days/i.test(existingDraft.payload?.raw_transcript || ""),
+    JSON.stringify({
+      operation: existingDraft.payload?.operation,
+      id: existingDraft.payload?.id,
+      action: existingDraft.payload?.action,
+    }),
   );
   pool.notes.delete("sticky-existing");
   pool.sessions.delete("sticky-existing");
@@ -680,7 +695,7 @@ async function main() {
       Boolean(priorPreview.payload?.raw_transcript),
   );
 
-  // Force pend-only args
+  // Force pend-only args (note_type must be a StickyNoteModal value)
   const unsafe = {
     encounterId,
     stickyText: STUB_IMC,
@@ -688,6 +703,7 @@ async function main() {
     is_autosave: true,
     note_type: "Something Else",
     dos: "2026-11-19",
+    hintPrompt: "Create an IMC Consult Note",
   };
   applyStickyPendBackendArgs(unsafe, ctx);
   pass(
@@ -695,6 +711,7 @@ async function main() {
     unsafe.action === "pend" &&
       unsafe.is_autosave === false &&
       unsafe.raw_transcript === STUB_IMC &&
+      unsafe.note_type === NOTE_TYPE_IMC &&
       unsafe.created_by === actorId,
   );
 
@@ -702,7 +719,8 @@ async function main() {
   const freshPreview = await previewStickyNoteSave(pool, ctx, {
     encounterId,
     clinicalFacts: CLINICAL_FACTS,
-    stickyText: STUB_IMC,
+    hintPrompt: stickyPrompt,
+    noteType: NOTE_TYPE_IMC,
   });
   const proposed = await proposeAction(pool, ctx, {
     actionType: ACTION_TYPES.API_METHOD,
@@ -764,7 +782,8 @@ async function main() {
   const preview2 = await previewStickyNoteSave(pool2, ctx2, {
     encounterId,
     clinicalFacts: CLINICAL_FACTS,
-    stickyText: STUB_IMC,
+    hintPrompt: stickyPrompt,
+    noteType: NOTE_TYPE_IMC,
   });
   const proposed2 = await proposeAction(pool2, ctx2, {
     actionType: ACTION_TYPES.API_METHOD,
@@ -796,7 +815,8 @@ async function main() {
   const signedPreview = await previewStickyNoteSave(poolSigned, ctxSigned, {
     encounterId,
     clinicalFacts: CLINICAL_FACTS,
-    stickyText: STUB_IMC,
+    hintPrompt: stickyPrompt,
+    noteType: NOTE_TYPE_IMC,
   });
   pass(
     "26b signed encounter Pending Sticky permitted (not Final)",

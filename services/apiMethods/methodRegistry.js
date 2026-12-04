@@ -273,8 +273,12 @@ async function executeMethod(methodName, {
           authToken,
         });
       }
+      const resolvedBackend =
+        typeof method.resolveBackend === "function"
+          ? method.resolveBackend(validated.payload) || method.backend
+          : method.backend;
       const api = await invokeRegisteredBackendMethod(
-        method.backend,
+        resolvedBackend,
         validated.payload,
         authToken,
       );
@@ -284,6 +288,7 @@ async function executeMethod(methodName, {
           clinicalContext,
           pool,
           api,
+          authToken,
         });
       } else {
         result = {
